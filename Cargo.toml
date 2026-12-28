@@ -22,6 +22,10 @@ path = "src/operations_v1_main.rs"
 name = "audit_records_v1"
 path = "src/audit_records_v1_main.rs"
 
+[[bin]]
+name = "retrieval_eval_v1"
+path = "src/retrieval_eval_v1_main.rs"
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"

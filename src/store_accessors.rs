@@ -82,7 +82,7 @@ impl Store {
                 .filter(|node| node.tenant_id == tenant_id)
                 .collect()
         };
-        let vector_scores = self.vector_score_map(query, &nodes);
+        let vector_scores = self.vector_score_map(query, &nodes, usize::MAX);
         let doc_scores = self.vector_doc_score_map(query, &data, &nodes);
         let hits = rank_nodes(nodes.into_iter(), query, 20, &vector_scores, &doc_scores)
             .into_iter()

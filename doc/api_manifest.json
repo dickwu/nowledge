@@ -470,6 +470,13 @@
   },
   {
     "method": "POST",
+    "path": "/v1/mcp",
+    "handler": "mcp",
+    "group": "MCP",
+    "file": "api/post_v1_mcp.md"
+  },
+  {
+    "method": "POST",
     "path": "/v1/rag/answer",
     "handler": "rag_answer",
     "group": "RAG",

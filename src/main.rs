@@ -31,11 +31,10 @@ async fn main() -> anyhow::Result<()> {
             completed_tasks = bootstrap.tasks.len(),
             "reconciled Meilisearch settings before hydration"
         );
-        let hydrated = state
-            .store
-            .hydrate_from_repository(&config.tenant_id)
-            .await?;
-        tracing::info!(%hydrated, "hydrated repository-backed metadata");
+        for (tenant_id, store) in state.tenant_stores() {
+            let hydrated = store.hydrate_from_repository(tenant_id).await?;
+            tracing::info!(%hydrated, "hydrated repository-backed metadata");
+        }
     }
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr)

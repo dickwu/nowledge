@@ -1,7 +1,7 @@
 # POST /v1/context/search
 
 ## Summary
-Search active retrieval fragments and create a trace for later reveal/debug operations. Raw source documents are excluded from default search, but standard and full responses include enough source/location provenance for UI highlighting and debugging.
+Search active retrieval fragments, optionally include state summaries and linked evidence, and create a trace for later reveal/debug operations. Raw source documents are excluded from default search, but standard and full responses include enough source/location provenance for UI highlighting and debugging.
 
 ## Handler
 - Rust handler: `context_search`
@@ -22,7 +22,10 @@ Schema: `ContextSearchRequest`
 | query | string | required | Search query matched against active fragments. At most `RAG_MAX_QUERY_CHARS` (default 8192) characters; longer values return 400 `validation_error`. |
 | mode | string | optional, default auto | Search mode selector. |
 | target_uri | string | optional | Target URI used by reveal-style searches. |
-| filters | object | optional, default null | Structured filters applied on top of the active fragment-only retrieval filter. |
+| scope | string | optional | `fragments` by default. `all` adds current fact and insight abstracts. `personal` restricts that set to the selected owner. `company` restricts it to shared fragments. `state` excludes history. `history` selects append-only event details. |
+| freshness | string | optional, default auto | `auto` prefers current state on comparable matches. `state` and `history` favor the named type more strongly and imply `scope=all` when scope is omitted. |
+| expand_links | boolean | optional | Enable or disable one hop for this request. Defaults to `RAG_EXPAND_LINKS` (false). |
+| filters | object | optional, default null | Structured filters apply to direct and linked results. |
 | include | string[] | optional, default [] | Optional payload expansions. Supported values: `traceback`, `links`, `neighbor_fragments`, `source_summary`, `artifact_refs`, `score_breakdown`, `raw_stage_debug`. |
 | return_profile | string | optional, default standard | Response profile: `compact`, `standard`, or `full`. |
 | owner_user_id | string | optional, auth default may apply | Owner scope. |
@@ -56,20 +59,76 @@ indexes are configured with English `stopWords`. `artifact_kind` and a
 trigram prefilter for `section_path_contains` are evaluated by Meilisearch;
 both are rechecked exactly after retrieval, so filter semantics are unchanged.
 
+### Ranking and expansion
+
+```json
+{"query":"reimbursement cutoff","owner_user_id":"u-42","scope":"all","freshness":"state","expand_links":true,"return_profile":"compact","limit":5}
+```
+
+Owner keys use their bound user. Services specify an authorized owner for
+private data. All scopes preserve the credential's tenant. A state fact must
+be active and within its validity interval. An active `supersedes` edge from
+the selected owner's replacement to an event marks that event as superseded.
+It remains searchable in history and ranks behind unsuperseded evidence
+even under a history preference. Corrections require explicit links.
+
+New fragments have a search-only projection with the title, ContextFS path,
+available section headings and original body. Short event details use the
+event title (type and entity) as their prefix, keeping opaque event IDs out
+of the embedding. Both eager and lazy vector embedding use that projection. Existing Meilisearch documents keep matching
+on their original fields. Reingestion adds the contextual field. Original
+bodies, snippets, checksums and offsets use the source text.
+
+The shortlist size is the greater of the requested limit and the smaller of
+`limit × RAG_VECTOR_OVERSAMPLE_MULTIPLIER` (default 4, range 1–32 for the
+multiplier) and `RAG_VECTOR_OVERSAMPLE_CAP` (default 100, range 1–1000).
+Only authorized candidates enter vector matching. The local ranker combines
+lexical and vector evidence with exact identifiers, title, path, heading and
+freshness. Meilisearch relevance is the primary signal where available.
+
+When enabled, expansion starts from up to three leading direct hits and
+their parent documents. It follows active outbound and inbound edges once,
+excluding structural `part_of` links. Query matches on link metadata,
+confidence and seed score determine priority. At most
+`RAG_LINK_EXPANSION_CAP` targets (default 5, range 1–50) are considered.
+The best authorized fragment or summary per target competes within the same
+result limit. The `links` include only attaches link metadata.
+
+### Optional HTTP reranking
+
+Leave `RAG_RERANKER_URL` unset for local ranking. An operator can configure a
+trusted HTTP(S) cross-encoder endpoint for the entire process. The URL must
+omit user information, query parameters and fragments. The server sends
+`POST` JSON with a redacted `query` and `documents`, an ordered array of
+sanitized title and body strings of up to 1,024 characters each. Text may
+still contain private data. Upstream redirects are disabled.
+
+Return `{"scores":[0.25,0.9]}` for a two-document batch. Scores must be in
+input order, one finite number from 0 to 1 per document. The result blends
+80% external score and 20% normalized local score. Missing results, invalid
+responses, bodies over 64 KiB and timeouts keep the local ranking.
+`RAG_RERANKER_TIMEOUT_MS` defaults to 1500 (range 1–30000). Requests whose
+limit exceeds the oversampling cap stay local.
+
 ## Response
 Schema: `ContextSearchResponse`
 
 | Field | Type | Description |
 | --- | --- | --- |
 | trace_id | string | Trace id for reveal/debug. |
-| hits | ContextHit[] | Matching fragment context hits. |
+| hits | ContextHit[] | Matching fragments or eligible summaries. |
 | groups | ContextSourceGroup[] | Source-level groups for `standard` and `full` profiles. Empty or omitted for `compact`. |
 | stages | object[] | Search stage details with sensitive backend fields redacted unless admin debug is enabled. |
+
+The final `retrieval` stage records the scope, freshness preference, shortlist
+limit, vector candidate count, expansion flag, final linked hit count, ranker
+(`local`, `http` or `local_fallback`) and [stage timings](get_v1_debug_traces_trace_id.md).
+Use `hits` for final ordering. Earlier stage URIs describe candidate selection.
 
 ### Return Profiles
 | Profile | Description |
 | --- | --- |
-| compact | Minimal hit shape for lightweight callers: `uri`, `title`, `layer`, `score`, and `snippet`, plus explicitly requested include payloads where applicable. No source groups. |
+| compact | Minimal hit shape for lightweight callers: `uri`, `title`, `layer`, `score`, `snippet` and freshness markers, plus explicitly requested include payloads where applicable. No source groups. |
 | standard | Default profile. Returns fragment provenance, source/location/block fields, artifact references, and source groups without returning full source document bodies. |
 | full | Standard fields plus source summaries, active `part_of` related links, and `source_relation=part_of`. Add `include: ["links"]` to include up to 5 non-`part_of` related links ordered by confidence and update time. |
 
@@ -90,7 +149,10 @@ Schema: `ContextSearchResponse`
 | uri | string | Fragment context URI. |
 | title | string | Fragment title. |
 | layer | integer | Context layer. |
-| score | number | Retrieval score; higher is more relevant. With the in-memory backend it is the lexical substring score blended with fragment-level and document-level turbovec vector similarity. With the Meilisearch backend it is the Meilisearch `_rankingScore` (0..1, typo/proximity/exactness aware) plus at most `0.05` of local hybrid adjustment; read-your-writes local rows not yet ranked by Meilisearch use the squashed local hybrid score on the same 0..1 scale. Compare scores only within one response. |
+| score | number | Final score, comparable within this response. Meilisearch's ranking score receives up to 0.05 of local adjustment before freshness and any optional external rerank. |
+| freshness_tier | string | `active_state`, `history` or `superseded`. |
+| active_state | boolean | True for currently eligible documents, facts and insights. |
+| superseded | boolean | True for an event displaced by an active scoped supersession link. |
 | node_kind | string? | Usually `fragment` for default retrieval. |
 | retrieval_role | string? | Usually `fragment` for default retrieval. |
 | source_id | string? | Source identifier when the fragment came from a source document. |
@@ -112,7 +174,7 @@ Schema: `ContextSearchResponse`
 | source_summary | ContextSourceSummary? | Lightweight parent source metadata when requested or using `full`. |
 | neighbor_fragments | ContextNeighborFragment[] | Adjacent source fragments when requested. |
 | related_links | ContextRelatedLink[] | Lightweight related links when requested or using `full`. |
-| score_breakdown | object? | Score details when requested: `lexical`, `vector`, `document_vector`, `meili` (each when scored), and `combined`. |
+| score_breakdown | object? | Local `lexical`, `contextual` and `linked` signals, available `vector`, `document_vector`, `meili` and `cross_encoder` scores, and final `combined`. |
 | snippet | string | Search snippet from the matching fragment. |
 
 Snippets are sanitized from the full fragment before truncation. Query-time
@@ -135,7 +197,7 @@ an eight-character heuristic floor to avoid rewriting ordinary short words.
 | top_hit_uri | string | URI of the top hit for the group. |
 
 ## Errors and Access Rules
-- Malformed JSON, unsupported `include`, unsupported `return_profile`, or invalid filter value types return 400.
+- Malformed JSON, unsupported `scope`, `freshness`, `include`, unsupported `return_profile`, or invalid filter value types return 400.
 - `limit` above `RAG_MAX_SEARCH_LIMIT` returns 400 `validation_error` with
   `details.field=limit` before retrieval.
 - Owner-scoped endpoints return 403 when the authenticated principal cannot access the requested owner.

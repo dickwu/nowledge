@@ -1789,6 +1789,7 @@ fn expected_policy(entry: &ManifestEntry) -> RouteGuard {
         | "History User Indexes"
         | "History Events"
         | "Links"
+        | "MCP"
         | "Ingest"
         | "RAG"
         | "Sessions"
@@ -1805,7 +1806,7 @@ fn route_policy_matrix_covers_every_manifest_handler_and_group() {
         serde_json::from_str(include_str!("../doc/api_manifest.json")).unwrap();
     assert_eq!(
         manifest.len(),
-        90,
+        91,
         "the policy matrix must cover all routes"
     );
     assert_eq!(
@@ -1856,6 +1857,7 @@ fn route_policy_matrix_covers_every_manifest_handler_and_group() {
     assert_eq!(policy_for("llm_status"), RouteGuard::User);
     assert_eq!(policy_for("llm_test"), RouteGuard::Admin);
     assert_eq!(policy_for("llm_title"), RouteGuard::User);
+    assert_eq!(policy_for("mcp"), RouteGuard::User);
     assert_eq!(policy_for("preflight_doc"), RouteGuard::CompanyWriter);
     assert_eq!(policy_for("delete_company_doc"), RouteGuard::Admin);
     assert_eq!(policy_for("upsert_dataset"), RouteGuard::CompanyWriter);

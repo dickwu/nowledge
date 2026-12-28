@@ -1,6 +1,61 @@
 use super::*;
 
+impl ContextNode {
+    /// Both state types use `<type>/<slug>` before a layer or attachment.
+    /// Either slug may itself be "source", so delimit by path position.
+    pub(crate) fn state_parent_uri(&self) -> Option<&str> {
+        let path = self
+            .uri
+            .strip_prefix("ctx://user/state/")
+            .or_else(|| self.uri.strip_prefix("ctx://user/insights/"))?;
+        let suffix = path.splitn(3, '/').nth(2).map_or(0, |tail| tail.len() + 1);
+        Some(&self.uri[..self.uri.len() - suffix])
+    }
+}
+
+impl KnowledgeLink {
+    /// A shared edge must never disclose a private endpoint, even if a
+    /// legacy import omitted its owner.
+    pub(crate) fn has_valid_owner_scope(&self) -> bool {
+        self.owner_user_id.is_some()
+            || !(self.source_uri.starts_with("ctx://user/")
+                || self.target_uri.starts_with("ctx://user/"))
+    }
+}
+
+impl StoreData {
+    pub(super) fn current_state_uris(&self, tenant: &str, owner: &str) -> HashSet<&str> {
+        self.state_items
+            .values()
+            .filter(|s| s.tenant_id == tenant && s.owner_user_id == owner && s.is_current())
+            .map(|s| s.context_uri.as_str())
+            .chain(
+                self.insights
+                    .values()
+                    .filter(|s| {
+                        s.tenant_id == tenant && s.owner_user_id == owner && s.status == "active"
+                    })
+                    .map(|s| s.context_uri.as_str()),
+            )
+            .collect()
+    }
+}
+
 impl Store {
+    /// A projected summary or attachment can outlive its parent fact.
+    pub(crate) fn context_is_current(&self, node: &ContextNode) -> Result<bool, ApiError> {
+        let Some(parent) = node.state_parent_uri() else {
+            return Ok(true);
+        };
+        let Some(owner) = node.owner_user_id.as_deref() else {
+            return Ok(false);
+        };
+        Ok(self
+            .read()?
+            .current_state_uris(&node.tenant_id, owner)
+            .contains(parent))
+    }
+
     pub fn upsert_state_fact(
         &self,
         tenant_id: &str,
@@ -222,6 +277,15 @@ impl Store {
         tenant_id: &str,
         req: StateSearchRequest,
     ) -> Result<StateSearchResponse, ApiError> {
+        self.search_state_matching(tenant_id, req, |_| true)
+    }
+
+    pub(crate) fn search_state_matching(
+        &self,
+        tenant_id: &str,
+        req: StateSearchRequest,
+        predicate: fn(&StateItem) -> bool,
+    ) -> Result<StateSearchResponse, ApiError> {
         let data = self.read()?;
         let mut hits: Vec<_> = data
             .state_items
@@ -234,6 +298,7 @@ impl Store {
                     .unwrap_or(true)
             })
             .filter(|item| req.status.is_empty() || item.status == req.status)
+            .filter(|item| predicate(item))
             .filter(|item| req.state_types.is_empty() || req.state_types.contains(&item.state_type))
             .filter(|item| {
                 req.query
@@ -796,6 +861,7 @@ impl Store {
             .links
             .values()
             .filter(|link| link.tenant_id == tenant_id)
+            .filter(|link| include_all_private || link.has_valid_owner_scope())
             .filter(|link| {
                 if let Some(owner) = req.owner_user_id.as_deref() {
                     link.owner_user_id.as_deref().is_none()

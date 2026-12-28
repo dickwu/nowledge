@@ -338,7 +338,22 @@ impl VectorMatcher {
         I: IntoIterator<Item = (String, u64, F)>,
         F: FnOnce() -> String,
     {
-        self.score_embedded_with_weight(query_vector, candidates, self.weight)
+        self.score_top_embedded(query_vector, candidates, usize::MAX)
+    }
+
+    /// Retrieve a bounded shortlist from the low-bit index. The allowlist still
+    /// covers every eligible candidate, including documents outside lexical top K.
+    pub(crate) fn score_top_embedded<I, F>(
+        &mut self,
+        query_vector: &[f32],
+        candidates: I,
+        top_k: usize,
+    ) -> VectorScoreMap
+    where
+        I: IntoIterator<Item = (String, u64, F)>,
+        F: FnOnce() -> String,
+    {
+        self.score_embedded_with_weight(query_vector, candidates, self.weight, top_k)
     }
 
     /// Like [`Self::score_embedded`], stamped with the document-level blend
@@ -352,7 +367,7 @@ impl VectorMatcher {
         I: IntoIterator<Item = (String, u64, F)>,
         F: FnOnce() -> String,
     {
-        self.score_embedded_with_weight(query_vector, candidates, self.doc_weight)
+        self.score_embedded_with_weight(query_vector, candidates, self.doc_weight, usize::MAX)
     }
 
     fn score_text_with_weight<I>(
@@ -377,6 +392,7 @@ impl VectorMatcher {
                 (key, fingerprint, move || text)
             }),
             weight,
+            usize::MAX,
         )
     }
 
@@ -385,6 +401,7 @@ impl VectorMatcher {
         query_vector: &[f32],
         candidates: I,
         weight: f32,
+        top_k: usize,
     ) -> VectorScoreMap
     where
         I: IntoIterator<Item = (String, u64, F)>,
@@ -399,9 +416,11 @@ impl VectorMatcher {
             return VectorScoreMap::default();
         }
 
-        let (scores, ids) =
-            self.index
-                .search_with_allowlist(query_vector, allowlist.len(), Some(&allowlist));
+        let (scores, ids) = self.index.search_with_allowlist(
+            query_vector,
+            top_k.min(allowlist.len()),
+            Some(&allowlist),
+        );
         let mut map = HashMap::with_capacity(ids.len());
         for (score, id) in scores.into_iter().zip(ids) {
             if let Some(key) = key_by_id.get(&id) {
@@ -532,6 +551,10 @@ impl Default for VectorScoreMap {
 }
 
 impl VectorScoreMap {
+    pub(crate) fn candidate_count(&self) -> usize {
+        self.scores.len()
+    }
+
     pub fn vector_score(&self, key: &str) -> Option<f32> {
         self.scores.get(key).copied()
     }

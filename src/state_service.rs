@@ -3,7 +3,7 @@ use crate::{
     models::{
         HistorySearchRequest, InsightEventsResponse, InsightPatchRequest, InsightResponse,
         InsightSearchRequest, InsightSearchResponse, InsightUpsertRequest, LinkResponse,
-        LinkSearchRequest, LinkSearchResponse, LinkUpsertRequest, PatchStateFactRequest,
+        LinkSearchRequest, LinkSearchResponse, LinkUpsertRequest, PatchStateFactRequest, StateItem,
         StateItemResponse, StateSearchRequest, StateSearchResponse, UpsertStateFactRequest,
     },
     store::Store,
@@ -54,6 +54,16 @@ impl StateService {
         request: StateSearchRequest,
     ) -> Result<StateSearchResponse, ApiError> {
         self.store.search_state(&self.tenant_id, request)
+    }
+
+    /// Apply validity windows before sorting and truncating the result.
+    /// The existing HTTP search intentionally permits out-of-window records.
+    pub(crate) fn search_current_state(
+        &self,
+        request: StateSearchRequest,
+    ) -> Result<StateSearchResponse, ApiError> {
+        self.store
+            .search_state_matching(&self.tenant_id, request, StateItem::is_current)
     }
 
     pub(crate) async fn upsert_insight(

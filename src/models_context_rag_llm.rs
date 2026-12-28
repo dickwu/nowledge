@@ -6,6 +6,13 @@ pub struct ContextSearchRequest {
     #[serde(default = "default_auto")]
     pub mode: String,
     pub target_uri: Option<String>,
+    /// Omission preserves the fragment-only contract. Explicit scopes may include L0 state.
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub expand_links: Option<bool>,
+    #[serde(default)]
+    pub freshness: String,
     #[serde(default)]
     pub filters: Value,
     #[serde(default)]
@@ -22,6 +29,9 @@ pub struct ContextSearchRequest {
 
 #[derive(Debug, Clone, Default)]
 pub struct ContextStructuredFilters {
+    pub scope: ContextScope,
+    /// Internal, ACL-checked targets for a single expansion query.
+    pub linked_uris: Vec<String>,
     pub source_id: Option<String>,
     pub revision_id: Option<String>,
     pub source_document_uri: Option<String>,
@@ -31,6 +41,29 @@ pub struct ContextStructuredFilters {
     pub page_idx_lte: Option<u32>,
     pub section_path_contains: Option<String>,
     pub artifact_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ContextScope {
+    #[default]
+    Fragments,
+    All,
+    Company,
+    Personal,
+    State,
+    History,
+}
+
+impl ContextNode {
+    pub(crate) fn is_history(&self) -> bool {
+        self.uri.starts_with("ctx://user/history/") && self.source_document_uri.is_none()
+    }
+
+    pub(crate) fn is_state_abstract(&self) -> bool {
+        self.layer == 0
+            && (self.uri.starts_with("ctx://user/state/")
+                || self.uri.starts_with("ctx://user/insights/"))
+    }
 }
 
 impl ContextStructuredFilters {
@@ -113,6 +146,12 @@ pub struct ContextNeighborFragment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextHit {
+    #[serde(default)]
+    pub freshness_tier: String,
+    #[serde(default)]
+    pub active_state: bool,
+    #[serde(default)]
+    pub superseded: bool,
     pub uri: String,
     pub title: String,
     pub layer: u8,

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::Read,
     sync::{
@@ -119,6 +119,7 @@ pub struct Config {
     pub allow_legacy_weak_index_hash_secret: bool,
     pub admin_token: Option<String>,
     pub auth_users: Vec<AuthUserConfig>,
+    pub project_credentials: Vec<ProjectCredential>,
     pub allow_unsafe_unauthenticated: bool,
     pub index_hash_secret: Vec<u8>,
     pub store_backend: String,
@@ -209,6 +210,12 @@ pub struct Config {
     pub vector_match_weight: f32,
     pub vector_match_doc_weight: f32,
     pub vector_match_min_score: f32,
+    pub vector_oversample_multiplier: usize,
+    pub vector_oversample_cap: usize,
+    pub expand_links: bool,
+    pub link_expansion_cap: usize,
+    pub reranker_url: Option<String>,
+    pub reranker_timeout_ms: u64,
     auth_config_error: Option<String>,
     boundary_config_error: Option<String>,
     previous_redaction_secrets: Vec<String>,
@@ -248,7 +255,26 @@ pub enum AuthUserScope {
     Admin,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Project keys can grant owner or tenant-service access, never administration.
+/// Keep credentials out of debug output and reject misspelled scope claims.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCredential {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub token: String,
+    pub scope: BearerTokenScope,
+    pub owner_user_id: Option<String>,
+    #[serde(default = "default_project_roles")]
+    pub roles: Vec<String>,
+}
+
+fn default_project_roles() -> Vec<String> {
+    vec!["user".to_string()]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BearerTokenScope {
     Owner,
     TenantService,
@@ -270,6 +296,20 @@ impl Config {
                 }
             },
             Err(_) => Vec::new(),
+        };
+        let project_credentials = match std::env::var("RAG_AUTH_USERS_JSON") {
+            Ok(value) => match parse_project_credentials(&value) {
+                Ok(users) => users,
+                Err(error) => {
+                    auth_errors.push(error.to_string());
+                    Vec::new()
+                }
+            },
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                auth_errors.push("RAG_AUTH_USERS_JSON must be valid UTF-8".to_string());
+                Vec::new()
+            }
         };
         let bearer_token_scope = match std::env::var("RAG_BEARER_TOKEN_SCOPE") {
             Ok(value) => match parse_bearer_token_scope(&value) {
@@ -358,6 +398,7 @@ impl Config {
             .unwrap_or(false),
             admin_token: std::env::var("RAG_ADMIN_TOKEN").ok(),
             auth_users,
+            project_credentials,
             allow_unsafe_unauthenticated: std::env::var("RAG_ALLOW_UNSAFE_UNAUTHENTICATED")
                 .map(|v| truthy(&v))
                 .unwrap_or_else(|_| default_allow_unsafe_unauthenticated(&run_mode)),
@@ -640,6 +681,26 @@ impl Config {
                 2.0,
                 &mut boundary_errors,
             ),
+            vector_oversample_multiplier: parse_env_number(
+                "RAG_VECTOR_OVERSAMPLE_MULTIPLIER",
+                4,
+                &mut boundary_errors,
+            ),
+            vector_oversample_cap: parse_env_number(
+                "RAG_VECTOR_OVERSAMPLE_CAP",
+                100,
+                &mut boundary_errors,
+            ),
+            expand_links: std::env::var("RAG_EXPAND_LINKS").is_ok_and(|v| truthy(&v)),
+            link_expansion_cap: parse_env_number("RAG_LINK_EXPANSION_CAP", 5, &mut boundary_errors),
+            reranker_url: std::env::var("RAG_RERANKER_URL")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            reranker_timeout_ms: parse_env_number(
+                "RAG_RERANKER_TIMEOUT_MS",
+                1_500,
+                &mut boundary_errors,
+            ),
             vector_match_min_score: parse_env_number(
                 "RAG_VECTOR_MATCH_MIN_SCORE",
                 0.25,
@@ -685,6 +746,11 @@ impl Config {
             secrets.push(token.clone());
         }
         secrets.extend(self.auth_users.iter().map(|user| user.token.clone()));
+        secrets.extend(
+            self.project_credentials
+                .iter()
+                .map(|user| user.token.clone()),
+        );
         if let Some(key) = &self.meili_api_key {
             secrets.push(key.clone());
         }
@@ -1032,6 +1098,39 @@ impl Config {
                 anyhow::bail!("{name} must be finite and non-negative");
             }
         }
+        for (name, value, maximum) in [
+            (
+                "RAG_VECTOR_OVERSAMPLE_MULTIPLIER",
+                self.vector_oversample_multiplier,
+                32,
+            ),
+            (
+                "RAG_VECTOR_OVERSAMPLE_CAP",
+                self.vector_oversample_cap,
+                1_000,
+            ),
+            ("RAG_LINK_EXPANSION_CAP", self.link_expansion_cap, 50),
+        ] {
+            if !(1..=maximum).contains(&value) {
+                anyhow::bail!("{name} must be between 1 and {maximum}");
+            }
+        }
+        if !(1..=30_000).contains(&self.reranker_timeout_ms) {
+            anyhow::bail!("RAG_RERANKER_TIMEOUT_MS must be between 1 and 30000");
+        }
+        if let Some(endpoint) = &self.reranker_url {
+            validate_absolute_http_url("RAG_RERANKER_URL", endpoint)?;
+            let url = reqwest::Url::parse(endpoint)?;
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                anyhow::bail!(
+                    "RAG_RERANKER_URL must not contain credentials, a query or a fragment"
+                );
+            }
+        }
         if !self.vector_match_min_score.is_finite()
             || !(MIN_VECTOR_MATCH_SCORE..=MAX_VECTOR_MATCH_SCORE)
                 .contains(&self.vector_match_min_score)
@@ -1053,7 +1152,7 @@ impl Config {
             && !self.allow_unsafe_unauthenticated
         {
             anyhow::bail!(
-                "production mode requires RAG_BEARER_TOKEN, RAG_ADMIN_TOKEN, RAG_AUTH_USERS, or explicit RAG_ALLOW_UNSAFE_UNAUTHENTICATED=true"
+                "production mode requires RAG_BEARER_TOKEN, RAG_ADMIN_TOKEN, RAG_AUTH_USERS, RAG_AUTH_USERS_JSON, or explicit RAG_ALLOW_UNSAFE_UNAUTHENTICATED=true"
             );
         }
 
@@ -1375,6 +1474,62 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn validate_project_credentials(&self) -> anyhow::Result<()> {
+        let mut projects = HashMap::new();
+        let mut tenants = HashMap::new();
+        for (index, user) in self.project_credentials.iter().enumerate() {
+            validate_secret("RAG_AUTH_USERS_JSON", Some(&user.token))?;
+            if !user
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b',')
+            {
+                anyhow::bail!("RAG_AUTH_USERS_JSON tokens must be single HTTP header values");
+            }
+            validate_roles(&user.roles, index + 1).map_err(|_| {
+                anyhow::anyhow!("RAG_AUTH_USERS_JSON entry {} has invalid roles", index + 1)
+            })?;
+            if user.roles.iter().any(|role| role == "admin") {
+                anyhow::bail!("RAG_AUTH_USERS_JSON does not grant admin access");
+            }
+            match (user.scope, user.owner_user_id.as_deref()) {
+                (BearerTokenScope::Owner, Some(owner))
+                    if !owner.is_empty() && owner == owner.trim() && owner != "*" => {}
+                (BearerTokenScope::TenantService, None) => {}
+                _ => {
+                    anyhow::bail!("RAG_AUTH_USERS_JSON requires owner_user_id only for owner scope")
+                }
+            }
+            let tenant = user.tenant_id.as_str();
+            let project = user.project_id.as_str();
+            for id in [tenant, project] {
+                if id.is_empty()
+                    || id.len() > 256
+                    || !id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                {
+                    anyhow::bail!("RAG_AUTH_USERS_JSON tenant_id and project_id must be 1–256 ASCII letters, digits, underscores, periods or hyphens");
+                }
+            }
+            // One persisted tenant namespace per project. Case variants can
+            // match the same Meilisearch equality filter and must not alias.
+            let binding = (tenant, project);
+            if (tenant != self.tenant_id && tenant.eq_ignore_ascii_case(&self.tenant_id))
+                || projects
+                    .insert(project.to_ascii_lowercase(), binding)
+                    .is_some_and(|old| old != binding)
+                || tenants
+                    .insert(tenant.to_ascii_lowercase(), binding)
+                    .is_some_and(|old| old != binding)
+            {
+                anyhow::bail!("RAG_AUTH_USERS_JSON must map each project to one distinct tenant");
+            }
+        }
+
+        Ok(())
+    }
+
     fn validate_auth_configuration(&self) -> anyhow::Result<()> {
         if let Some(error) = &self.auth_config_error {
             anyhow::bail!("invalid authentication configuration: {error}");
@@ -1406,6 +1561,13 @@ impl Config {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        self.validate_project_credentials()?;
+        for user in &self.project_credentials {
+            if !credentials.insert(user.token.as_str()) {
+                anyhow::bail!("authentication credentials must be unique (RAG_AUTH_USERS_JSON)");
             }
         }
 
@@ -1518,6 +1680,7 @@ impl Config {
             || self.bearer_token.is_some()
             || self.admin_token.is_some()
             || !self.auth_users.is_empty()
+            || !self.project_credentials.is_empty()
     }
 
     pub fn test() -> Self {
@@ -1534,6 +1697,7 @@ impl Config {
             allow_legacy_weak_index_hash_secret: false,
             admin_token: None,
             auth_users: Vec::new(),
+            project_credentials: Vec::new(),
             allow_unsafe_unauthenticated: true,
             index_hash_secret: b"test-secret".to_vec(),
             store_backend: "memory".to_string(),
@@ -1617,6 +1781,12 @@ impl Config {
             vector_match_weight: 4.0,
             vector_match_doc_weight: 2.0,
             vector_match_min_score: 0.25,
+            vector_oversample_multiplier: 4,
+            vector_oversample_cap: 100,
+            expand_links: false,
+            link_expansion_cap: 5,
+            reranker_url: None,
+            reranker_timeout_ms: 1_500,
             auth_config_error: None,
             boundary_config_error: None,
             previous_redaction_secrets: Vec::new(),
@@ -2005,6 +2175,21 @@ fn parse_bearer_token_scope(value: &str) -> anyhow::Result<BearerTokenScope> {
         "tenant_service" => Ok(BearerTokenScope::TenantService),
         _ => anyhow::bail!("RAG_BEARER_TOKEN_SCOPE must be owner or tenant_service"),
     }
+}
+
+fn parse_project_credentials(value: &str) -> anyhow::Result<Vec<ProjectCredential>> {
+    // Serde errors may contain untrusted field names or credential values.
+    let users: Vec<ProjectCredential> = serde_json::from_str(value).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid RAG_AUTH_USERS_JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    if users.is_empty() {
+        anyhow::bail!("RAG_AUTH_USERS_JSON must be a non-empty array when set");
+    }
+    Ok(users)
 }
 
 fn parse_auth_users(value: &str) -> anyhow::Result<Vec<AuthUserConfig>> {
@@ -2495,6 +2680,60 @@ mod tests {
         ] {
             assert!(parse_auth_users(value).is_err(), "accepted {value:?}");
         }
+    }
+
+    #[test]
+    fn project_credentials_parse_without_exposing_invalid_json_values() {
+        let valid = r#"[{"tenant_id":"tenant-a","project_id":"alpha","token":"fixture-credential","scope":"tenant_service"}]"#;
+        let users = parse_project_credentials(valid).unwrap();
+        assert_eq!(users[0].roles, ["user"]);
+        for entry in [
+            "[]",
+            "{}",
+            &valid.replace("tenant_service", "fixture-invalid-input"),
+            &valid.replace("project_id", "fixture-invalid-input"),
+            &valid.replace("tenant_service", "admin"),
+        ] {
+            let error = parse_project_credentials(entry).err().unwrap().to_string();
+            assert!(error.contains("RAG_AUTH_USERS_JSON"));
+            assert!(!error.contains("fixture-"));
+        }
+    }
+
+    #[test]
+    fn project_credentials_reject_ambiguous_tenants_scopes_and_keys() {
+        let mut config = Config::test();
+        config.project_credentials = parse_project_credentials(
+            r#"[{"tenant_id":"tenant-a","project_id":"alpha","token":"fixture-first","scope":"tenant_service"},
+                {"tenant_id":"tenant-b","project_id":"beta","token":"fixture-second","scope":"owner","owner_user_id":"user-a"}]"#
+        ).unwrap();
+        config.validate_startup().unwrap();
+        assert!(config.has_any_auth());
+        for change in [
+            (|user: &mut ProjectCredential| user.tenant_id = "tenant-a".into())
+                as fn(&mut ProjectCredential),
+            |user| user.tenant_id = "TENANT-A".into(),
+            |user| user.tenant_id = "TEST-TENANT".into(),
+            |user| user.tenant_id = "invalid tenant".into(),
+            |user| user.project_id = "alpha".into(),
+            |user| user.project_id.clear(),
+            |user| user.token = "fixture-first".into(),
+            |user| user.token = "short".into(),
+            |user| user.token = "first,second".into(),
+            |user| user.roles.push("admin".into()),
+            |user| user.roles.clear(),
+            |user| user.owner_user_id = None,
+            |user| user.owner_user_id = Some("*".into()),
+            |user| user.scope = BearerTokenScope::TenantService,
+        ] {
+            let mut invalid = config.clone();
+            change(&mut invalid.project_credentials[1]);
+            let error = invalid.validate_startup().unwrap_err().to_string();
+            assert!(error.contains("RAG_AUTH_USERS_JSON"));
+            assert!(!error.contains("fixture-"));
+        }
+        config.admin_token = Some(config.project_credentials[0].token.clone());
+        assert!(config.validate_startup().is_err());
     }
 
     #[test]

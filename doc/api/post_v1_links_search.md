@@ -37,6 +37,8 @@ Schema: `LinkSearchResponse`
 | backlinks | KnowledgeLink[] | Inbound links to uri when requested. |
 
 ## Errors and Access Rules
+- Shared links that name a private `ctx://user/` endpoint without a bound
+  owner are excluded from non-admin results and from MCP traversal.
 - Malformed JSON or missing required runtime fields returns 400.
 - `limit` above `RAG_MAX_SEARCH_LIMIT` returns 400 `validation_error` with
   `details.field=limit` before search.

@@ -15,7 +15,11 @@ specs.
 - Shared company context index semantics via `rag_company_context`.
 - ContextFS URI nodes with L0 `.abstract`, L1 `.overview`, and L2 detail/chunk
   layers.
-- Staged retrieval and trace records.
+- Staged retrieval and [offline trace evaluation](doc/retrieval-eval.md).
+- [Read-only MCP tools](doc/api/post_v1_mcp.md) for search, browsing, progressive
+  reads, bidirectional links, current state and history.
+- Project-scoped HTTP and MCP credentials. See the integration guides for
+  [gfit](doc/integration/gfit.md) and [other projects](doc/integration/company-projects.md).
 - Company document preflight, revisions, and activation.
 - Structured dataset snapshots, idempotent row ingestion, and deterministic
   numeric summary calculation.
@@ -107,6 +111,12 @@ RAG_VECTOR_MATCH_ENABLED=true
 RAG_VECTOR_MATCH_WEIGHT=4.0
 RAG_VECTOR_MATCH_DOC_WEIGHT=2.0
 RAG_VECTOR_MATCH_MIN_SCORE=0.25
+RAG_VECTOR_OVERSAMPLE_MULTIPLIER=4
+RAG_VECTOR_OVERSAMPLE_CAP=100
+RAG_EXPAND_LINKS=false
+RAG_LINK_EXPANSION_CAP=5
+# RAG_RERANKER_URL=http://127.0.0.1:9000/rerank
+RAG_RERANKER_TIMEOUT_MS=1500
 RAG_INGEST_MAX_CONCURRENT_TASKS=2
 RAG_INGEST_QUEUE_CAPACITY=16
 RAG_INGEST_TASK_RETENTION_SECONDS=86400
@@ -390,6 +400,14 @@ unless `RAG_ALLOW_UNSAFE_UNAUTHENTICATED=true` is set explicitly.
 silently selecting a disabled client. Required primary and analysis profiles
 both participate in readiness.
 
+For several projects on one listener, set `RAG_AUTH_USERS_JSON` to a
+[nonempty array of project credentials](doc/integration/company-projects.md).
+Each project maps to one tenant. The authenticated key selects its resources
+for all protected routes, including `POST /v1/mcp`. Optional `X-Tenant-ID`
+and `X-Project-ID` assertions must match exactly. Bearer and `X-API-Key`
+authentication both work. If both headers are sent they must agree. Legacy
+credentials keep the configured `RAG_TENANT_ID` and have no project claim.
+
 Authentication data scope is explicit. A named owner in `RAG_AUTH_USERS` creates
 an owner-bound principal; the literal owner `*` creates a tenant-service
 principal. Feature roles do not widen data scope: an owner-bound
@@ -401,7 +419,7 @@ credentials should prefer `RAG_ADMIN_TOKEN`. Legacy named-owner
 warning; migrate them to `*:token:admin` or `RAG_ADMIN_TOKEN` before the
 compatibility window ends on 2026-10-01 in v0.13.0.
 
-Every bearer, admin, and `RAG_AUTH_USERS` credential must contain at least eight
+Every bearer, admin, `RAG_AUTH_USERS` and `RAG_AUTH_USERS_JSON` credential must contain at least eight
 characters. Other configured secrets used by the response redactor—including
 Meilisearch/OpenAI keys, a readable index-HMAC key, Codex auth-file tokens, and
 explicit previous secrets—must contain at least four characters. Empty,
@@ -633,6 +651,13 @@ responses add source groups and location/block provenance for highlighting.
 `POST /v1/rag/answer` citations preserve the same provenance, including source
 document URI, page index, bounding box, block type, section path, artifact refs,
 fragment offsets, and checksums when available.
+
+Opt into current fact and insight summaries with `scope: "all"` or select
+`"state"` or `"history"`. Use `expand_links: true` to retrieve one hop of
+related evidence. The [search contract](doc/api/post_v1_context_search.md)
+describes freshness, limits, stage timings and the optional HTTP reranker.
+Local fusion requires no provider. Configure an external endpoint only when
+it may receive queries and document excerpts for every hosted tenant.
 
 Document matching is hybrid: full documents and their fragments are embedded
 into a [turbovec](https://github.com/RyanCodrai/turbovec) quantized vector

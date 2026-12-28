@@ -26,6 +26,14 @@ Schema: `TraceRecord`
 | --- | --- | --- |
 | ... | TraceRecord | Trace record including query, mode, stages, context URIs, owner, and timestamps after configured-secret redaction. |
 
+Use `context_uris` for the final ranked list. The `retrieval` stage records
+`latency_ms` for `lexical` (including backend lookup and candidate filtering),
+`vector` (fragment and document evidence), `rerank` (local and optional HTTP),
+`link_expansion` (zero when disabled) and `total` (including response shaping,
+excluding background persistence). Older traces can lack timings.
+The [offline evaluation guide](../retrieval-eval.md) covers JSON and JSONL
+sampling, independent judgments, quality metrics and p50/p95/mean timings.
+
 ## Errors and Access Rules
 - Malformed JSON or missing required runtime fields returns 400.
 - Owner-scoped endpoints return 403 when the authenticated principal cannot access the requested owner.
@@ -33,7 +41,7 @@ Schema: `TraceRecord`
   the trace before serialization.
 - Recent traces are served from a bounded in-process cache; older traces are
   read through from `rag_traces` by tenant-scoped id. Traces older than
-  `RAG_TRACE_RETENTION_DAYS` (default 30) are deleted and return 404.
+  `RAG_TRACE_RETENTION_DAYS` (default 30) are deleted and return 404. Set the value to 0 to disable age-based deletion.
 - Store, Meilisearch, or LLM failures are returned through the shared ApiError JSON envelope.
 
 ## Internal Logic Call Graph

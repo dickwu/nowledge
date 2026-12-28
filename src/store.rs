@@ -53,6 +53,8 @@ mod harness_eval;
 mod history;
 #[path = "store_ingest.rs"]
 mod ingest;
+#[path = "store_retrieval.rs"]
+mod retrieval;
 #[path = "store_sessions.rs"]
 mod sessions;
 #[path = "store_state_insights.rs"]
@@ -83,6 +85,7 @@ pub struct Store {
     resolver: EventIndexResolver,
     repository: Arc<dyn KnowledgeRepository>,
     vector: Arc<Mutex<VectorMatcher>>,
+    reranker: Option<Arc<dyn crate::rerank::Reranker>>,
     traces: Arc<TraceRecorder>,
     redaction_config: Arc<Config>,
     parser_registry: ParserRegistry,
@@ -1134,6 +1137,8 @@ impl Store {
             resolver: EventIndexResolver::new(config.index_hash_secret.clone()),
             repository,
             vector: Arc::new(Mutex::new(VectorMatcher::from_config(config))),
+            reranker: crate::rerank::HttpReranker::from_config(config)
+                .map(|ranker| Arc::new(ranker) as Arc<dyn crate::rerank::Reranker>),
             traces: Arc::new(TraceRecorder::new(persist_traces)),
             redaction_config: Arc::new(config.clone()),
             parser_registry: ParserRegistry::new(config),
@@ -2860,22 +2865,23 @@ impl Store {
     /// Per-query turbovec scores for candidate fragments. The query
     /// embedding and the bounded fragment texts and fingerprints are built
     /// before the shared matcher lock is taken.
-    fn vector_score_map(&self, query: &str, nodes: &[ContextNode]) -> VectorScoreMap {
+    fn vector_score_map(&self, query: &str, nodes: &[ContextNode], top_k: usize) -> VectorScoreMap {
         let Some(query_vector) = self.vector_query(query) else {
             return VectorScoreMap::default();
         };
         let candidates = nodes
             .iter()
             .map(|node| {
-                let text = node_match_text(node);
+                let text = crate::fragmenter::contextual_text(node);
                 (vector_match_key(node), text_fingerprint(&text), text)
             })
             .collect::<Vec<_>>();
-        self.vector_matcher().score_embedded(
+        self.vector_matcher().score_top_embedded(
             &query_vector,
             candidates
                 .into_iter()
                 .map(|(key, fingerprint, text)| (key, fingerprint, move || text)),
+            top_k,
         )
     }
 
@@ -5306,6 +5312,7 @@ impl Store {
                             && link.status == "active"
                             && link.relation == "part_of"
                             && link.source_uri == fragment.uri
+                            && link_visible_to_owner(link, source_owner_user_id.as_deref())
                     })
                     .map(|link| link.target_uri.clone())
             })
@@ -6597,7 +6604,7 @@ impl Store {
             document_match_text(&retrieval_title, &retrieval_content),
         ));
         warm_entries.extend(nodes.iter().map(|node| {
-            let text = node_match_text(node);
+            let text = crate::fragmenter::contextual_text(node);
             (vector_match_key(node), text_fingerprint(&text), text)
         }));
 
@@ -7869,11 +7876,10 @@ fn doc_candidates_locked<'a>(
 /// fragments; the regression suite pins this.
 fn hybrid_node_score(
     node: &ContextNode,
-    query: &str,
+    text: f32,
     vector_scores: &VectorScoreMap,
     doc_scores: &VectorScoreMap,
 ) -> Option<f32> {
-    let text = text_score(&node_match_text(node), query);
     let fragment = vector_scores.combined_score(&vector_match_key(node), text)?;
     let document = node
         .source_document_uri
@@ -7918,9 +7924,14 @@ fn rank_nodes(
 ) -> Vec<(ContextNode, f32)> {
     let mut scored: Vec<_> = nodes
         .filter_map(|node| {
-            hybrid_node_score(&node, query, vector_scores, doc_scores)
-                .filter(|score| *score > 0.0)
-                .map(|score| (node, score))
+            hybrid_node_score(
+                &node,
+                text_score(&node_match_text(&node), query),
+                vector_scores,
+                doc_scores,
+            )
+            .filter(|score| *score > 0.0)
+            .map(|score| (node, score))
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -7939,6 +7950,14 @@ fn context_hit_from_node(
 ) -> ContextHit {
     let safe_body = mask_secret_fragment_projection_preserving_chars(&node.body, redaction_secrets);
     ContextHit {
+        freshness_tier: if node.is_history() {
+            "history"
+        } else {
+            "active_state"
+        }
+        .into(),
+        active_state: !node.is_history(),
+        superseded: false,
         uri: node.uri.clone(),
         title: node.title.clone(),
         layer: node.layer,
@@ -8312,19 +8331,6 @@ fn retrieval_role_for_layer(layer: u8) -> &'static str {
     }
 }
 
-fn stage_value(stage: &str, hits: &[(ContextNode, f32)], owner_user_id: Option<&str>) -> Value {
-    json!({
-        "stage": stage,
-        "owner_scoped": owner_user_id.is_some(),
-        "hits": hits.iter().map(|(node, score)| json!({
-            "uri": node.uri,
-            "layer": node.layer,
-            "score": score,
-            "index_alias": node.index_kind,
-        })).collect::<Vec<_>>()
-    })
-}
-
 fn strip_layer_suffix(uri: &str) -> String {
     uri.strip_suffix("/.abstract")
         .or_else(|| uri.strip_suffix("/.overview"))
@@ -8605,6 +8611,7 @@ fn parse_context_filters(filters: &Value) -> Result<ContextStructuredFilters, Ap
         page_idx_lte: optional_filter_u32(object, "page_idx_lte")?,
         section_path_contains: optional_filter_string(object, "section_path_contains")?,
         artifact_kind: optional_filter_string(object, "artifact_kind")?,
+        ..Default::default()
     })
 }
 
@@ -8830,7 +8837,8 @@ fn neighbor_fragments_for_hit_locked(
 }
 
 fn link_visible_to_owner(link: &KnowledgeLink, owner_user_id: Option<&str>) -> bool {
-    owner_can_see_optional(link.owner_user_id.as_deref(), owner_user_id)
+    link.has_valid_owner_scope()
+        && owner_can_see_optional(link.owner_user_id.as_deref(), owner_user_id)
 }
 
 fn owner_can_see_optional(resource_owner: Option<&str>, owner_user_id: Option<&str>) -> bool {
@@ -9039,7 +9047,7 @@ fn user_event_index_id(tenant_hash: &str, owner_user_id_hash: &str) -> String {
     format!("uei__t_{tenant_hash}__u_{owner_user_id_hash}")
 }
 
-fn company_revision_source_document_uri(source_id: &str, revision_id: &str) -> String {
+pub(crate) fn company_revision_source_document_uri(source_id: &str, revision_id: &str) -> String {
     format!(
         "ctx://company/docs/{}/source/{}",
         sanitize_slug(source_id),

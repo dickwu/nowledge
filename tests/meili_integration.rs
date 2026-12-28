@@ -5009,3 +5009,80 @@ async fn meili_search_fails_for_missing_managed_indexes_but_not_unprovisioned_us
     );
     assert!(message.contains("meili_code=index_not_found"), "{message}");
 }
+
+#[tokio::test]
+async fn project_scoped_retrieval_survives_restart_with_one_hop_and_state() {
+    let _guard = live_meili_test_guard().await;
+    let run = uuid::Uuid::now_v7();
+    let tenants = [format!("test-left-{run}"), format!("test-right-{run}")];
+    let Some(mut config) = meili_config_with_tenant(tenants[0].clone()).await else {
+        return;
+    };
+    config.write_consistency = WriteConsistency::WaitForIndex;
+    config.vector_match_enabled = false;
+    let credentials = ["fixture-left-service", "fixture-right-service"];
+    config.project_credentials=serde_json::from_value(json!([
+        {"tenant_id":tenants[0],"project_id":"left","scope":"tenant_service","token":credentials[0]},
+        {"tenant_id":tenants[1],"project_id":"right","scope":"tenant_service","token":credentials[1]}
+    ])).unwrap();
+    let (state, _, app) = start_meili_app(&config).await;
+    let owner = "shared-owner";
+    let run_test=async {
+        for (credential, word) in credentials.iter().zip(["amethyst","tourmaline"]) {
+            let (status, fact)=try_call_with_token(app.clone(),Method::PUT,"/v1/state/profile/facts/shared",
+                json!({"owner_user_id":owner,"state_type":"profile","statement":format!("{word} current")}),credential).await.map_err(anyhow::Error::msg)?;
+            ensure!(status.is_success(),"could not create fact: {status}");
+            let (status, doc)=try_call_with_token(app.clone(),Method::POST,"/v1/ingest/files:sync",
+                json!({"owner_user_id":owner,"source_id":"shared","revision_id":"v1","title":"Guide","content":"related material"}),credential).await.map_err(anyhow::Error::msg)?;
+            ensure!(status.is_success(),"could not ingest document: {status}");
+            let (status,_)=try_call_with_token(app.clone(),Method::POST,"/v1/links",
+                json!({"owner_user_id":owner,"relation":"supports","source_uri":doc["source_document_uri"],"target_uri":fact["context_uri"]}),credential).await.map_err(anyhow::Error::msg)?;
+            ensure!(status.is_success(),"could not create backlink: {status}");
+        }
+        let fresh=AppState::new(Arc::new(config.clone()));
+        fresh.meili.bootstrap(false).await?;
+        for (tenant,store) in fresh.tenant_stores() {
+            store.hydrate_from_repository(tenant).await?;
+        }
+        let app=build_router(fresh);
+        for (idx, credential) in credentials.iter().enumerate() {
+            let args=json!({"owner_user_id":owner,"query":"amethyst","scope":"state","expand_links":true});
+            let (status, result)=try_call_with_token(app.clone(),Method::POST,"/v1/context/search",args.clone(),credential).await.map_err(anyhow::Error::msg)?;
+            ensure!(status.is_success(),"scoped search failed: {status} {}",result["error"]);
+            let found=result["hits"].as_array().ok_or_else(||anyhow!("missing search hits"))?;
+            if idx==0 {
+                ensure!(found.len()==2 && found[0]["layer"]==0 && found[0]["active_state"]==true
+                    && found[1]["source_id"]=="shared" && found[1]["score_breakdown"]["linked"]==true,"expected current fact and linked document, got {found:?}");
+            } else {
+                ensure!(found.is_empty(),"foreign tenant data in HTTP search");
+            }
+            let (status,result)=try_call_with_token(app.clone(),Method::POST,"/v1/mcp",
+                json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"nowledge_search","arguments":args}}),credential).await.map_err(anyhow::Error::msg)?;
+            ensure!(status.is_success() && result["result"]["structuredContent"]["hits"].as_array().is_some_and(|hits|hits.len()==found.len()),"MCP and HTTP scopes disagree");
+        }
+        Ok::<_,anyhow::Error>(())
+    }.await;
+    for tenant in &tenants {
+        let routing = state
+            .store
+            .resolver()
+            .resolve(tenant, owner, false, true)
+            .unwrap();
+        assert_cleanup_results(vec![
+            (
+                "fixed project rows",
+                delete_tenant_rows_and_wait(&state.meili, tenant, FIXED_INDEXES).await,
+            ),
+            (
+                "project event index",
+                delete_index_and_wait(&config, &state.meili, &routing.event_index_uid).await,
+            ),
+            (
+                "project context index",
+                delete_index_and_wait(&config, &state.meili, &routing.personal_context_index_uid)
+                    .await,
+            ),
+        ]);
+    }
+    run_test.expect("scoped retrieval should survive hydration");
+}

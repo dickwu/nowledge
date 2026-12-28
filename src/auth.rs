@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{FromRef, FromRequestParts},
-    http::{header::AUTHORIZATION, request::Parts},
+    extract::{FromRef, FromRequestParts, Request},
+    http::{request::Parts, HeaderMap},
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -27,6 +27,7 @@ pub enum PrincipalScope {
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub tenant_id: String,
+    pub project_id: Option<String>,
     pub scope: PrincipalScope,
     pub roles: Vec<String>,
 }
@@ -207,7 +208,7 @@ where
         };
         enforce_principal_rate_limit(&principal, &auth_state)?;
         if let Err(error) = principal.require_company_write() {
-            if !auth_state.config().allow_legacy_shared_writer {
+            if principal.project_id.is_some() || !auth_state.config().allow_legacy_shared_writer {
                 audit_shared_write_denial(
                     Some(&principal),
                     &auth_state,
@@ -302,12 +303,28 @@ impl UserGuard {
     }
 }
 
-fn authenticate(parts: &Parts, state: &AuthState) -> Result<Principal, ApiError> {
+fn authenticate(parts: &mut Parts, state: &AuthState) -> Result<Principal, ApiError> {
+    let principal = credential_principal(parts, state)?;
+    for (header, expected) in [
+        ("x-tenant-id", Some(principal.tenant_id.as_str())),
+        ("x-project-id", principal.project_id.as_deref()),
+    ] {
+        match single_header(&parts.headers, header) {
+            Ok(None) => {}
+            Ok(Some(value)) if Some(value) == expected => {}
+            _ => return Err(ApiError::forbidden("credential scope mismatch")),
+        }
+    }
+    Ok(principal)
+}
+
+fn credential_principal(parts: &mut Parts, state: &AuthState) -> Result<Principal, ApiError> {
     let config = state.config();
     if !config.has_any_auth() {
         if config.allow_unsafe_unauthenticated {
             return Ok(Principal {
                 tenant_id: config.tenant_id.clone(),
+                project_id: None,
                 scope: PrincipalScope::Admin,
                 roles: vec!["admin".to_string()],
             });
@@ -317,18 +334,38 @@ fn authenticate(parts: &Parts, state: &AuthState) -> Result<Principal, ApiError>
         ));
     }
 
-    let actual = bearer(parts)?;
-    if actual.is_empty() {
-        return Err(ApiError::Unauthorized("invalid bearer token".to_string()));
-    }
-
-    // Exactly one configured credential must match; duplicates stay ambiguous
-    // and are rejected just like the previous linear scan did.
-    let credential = match state.credentials().lookup(actual) {
-        [credential] => *credential,
-        _ => return Err(ApiError::Unauthorized("invalid bearer token".to_string())),
-    };
+    let credential = parts
+        .extensions
+        .remove::<ResolvedCredential>()
+        .unwrap_or_else(|| state.credentials().resolve(&parts.headers))
+        .0
+        .map_err(|reason| ApiError::Unauthorized(reason.to_string()))?;
     match credential {
+        CredentialRef::Project(index) => {
+            let user = config
+                .project_credentials
+                .get(index)
+                .filter(|user| user.tenant_id == config.tenant_id)
+                .ok_or_else(|| ApiError::forbidden("credential scope mismatch"))?;
+            let scope = match (user.scope, user.owner_user_id.as_deref()) {
+                (BearerTokenScope::Owner, Some(owner)) if !owner.trim().is_empty() => {
+                    PrincipalScope::Owner {
+                        owner_user_id: owner.to_string(),
+                    }
+                }
+                (BearerTokenScope::TenantService, None) => PrincipalScope::TenantService,
+                _ => return Err(ApiError::forbidden("invalid credential scope")),
+            };
+            Ok(Principal {
+                tenant_id: user.tenant_id.clone(),
+                project_id: Some(user.project_id.clone()),
+                scope,
+                roles: user.roles.clone(),
+            })
+        }
+        _ if config.tenant_id != state.credentials().default_tenant_id => {
+            Err(ApiError::forbidden("credential scope mismatch"))
+        }
         CredentialRef::AuthUser(index) => {
             let user = config
                 .auth_users
@@ -338,6 +375,7 @@ fn authenticate(parts: &Parts, state: &AuthState) -> Result<Principal, ApiError>
         }
         CredentialRef::Admin => Ok(Principal {
             tenant_id: config.tenant_id.clone(),
+            project_id: None,
             scope: PrincipalScope::Admin,
             roles: vec!["admin".to_string()],
         }),
@@ -366,6 +404,7 @@ fn bearer_token_principal(config: &Config) -> Result<Principal, ApiError> {
     .ok_or_else(|| ApiError::Unauthorized("invalid bearer token".to_string()))?;
     Ok(Principal {
         tenant_id: config.tenant_id.clone(),
+        project_id: None,
         scope,
         roles: vec!["user".to_string()],
     })
@@ -381,20 +420,40 @@ fn principal_from_auth_user(tenant_id: &str, user: &AuthUserConfig) -> Principal
     };
     Principal {
         tenant_id: tenant_id.to_string(),
+        project_id: None,
         scope,
         roles: user.roles.clone(),
     }
 }
 
-fn bearer(parts: &Parts) -> Result<&str, ApiError> {
-    let header = parts
-        .headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiError::Unauthorized("missing Authorization bearer token".to_string()))?;
+fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let first = values
+        .next()
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| ())?;
+    if values.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
+}
 
-    bearer_credentials(header)
-        .ok_or_else(|| ApiError::Unauthorized("Authorization must be a Bearer token".to_string()))
+fn presented_credential(headers: &HeaderMap) -> Result<&str, &'static str> {
+    let bearer =
+        match single_header(headers, "authorization").map_err(|_| "invalid bearer token")? {
+            Some(header) => {
+                Some(bearer_credentials(header).ok_or("Authorization must be a Bearer token")?)
+            }
+            None => None,
+        };
+    let api_key = single_header(headers, "x-api-key").map_err(|_| "invalid API key")?;
+    match (bearer, api_key) {
+        (Some(a), Some(b)) if a != b => Err("conflicting credentials"),
+        (None, None) => Err("missing Authorization bearer token"),
+        (Some(""), _) | (None, Some("")) => Err("invalid bearer token"),
+        (Some(value), _) | (None, Some(value)) => Ok(value),
+    }
 }
 
 /// Parse `Authorization: Bearer <token>`. The auth-scheme is
@@ -414,9 +473,15 @@ type CredentialTag = [u8; 32];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CredentialRef {
     AuthUser(usize),
+    Project(usize),
     Admin,
     Bearer,
 }
+
+/// A private, single-request lookup result shared by dispatch and the guard.
+/// Only the configured credential reference crosses this boundary.
+#[derive(Clone, Copy)]
+struct ResolvedCredential(Result<CredentialRef, &'static str>);
 
 /// Startup-precomputed index of configured credentials.
 ///
@@ -434,6 +499,7 @@ pub(crate) enum CredentialRef {
 pub(crate) struct CredentialIndex {
     key: Vec<u8>,
     tags: HashMap<CredentialTag, Vec<CredentialRef>>,
+    default_tenant_id: String,
 }
 
 impl CredentialIndex {
@@ -451,9 +517,18 @@ impl CredentialIndex {
         let mut index = Self {
             key,
             tags: HashMap::new(),
+            default_tenant_id: config.tenant_id.clone(),
         };
+        // The binary validates at startup. Embedded routers can construct
+        // their state directly, and must also fail closed on an invalid map.
+        if config.validate_project_credentials().is_err() {
+            return index;
+        }
         for (position, user) in config.auth_users.iter().enumerate() {
             index.insert(&user.token, CredentialRef::AuthUser(position));
+        }
+        for (position, user) in config.project_credentials.iter().enumerate() {
+            index.insert(&user.token, CredentialRef::Project(position));
         }
         if let Some(token) = config.admin_token.as_deref() {
             index.insert(token, CredentialRef::Admin);
@@ -462,6 +537,43 @@ impl CredentialIndex {
             index.insert(token, CredentialRef::Bearer);
         }
         index
+    }
+
+    fn resolve(&self, headers: &HeaderMap) -> ResolvedCredential {
+        ResolvedCredential(presented_credential(headers).and_then(
+            |token| match self.lookup(token) {
+                [credential] => Ok(*credential),
+                _ => Err("invalid bearer token"),
+            },
+        ))
+    }
+
+    pub(crate) fn project_tenants<'a>(
+        &'a self,
+        config: &'a Config,
+    ) -> impl Iterator<Item = &'a str> {
+        self.tags.values().filter_map(|refs| match refs.as_slice() {
+            [CredentialRef::Project(index)] => {
+                Some(config.project_credentials[*index].tenant_id.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn bound_tenant<'a>(
+        &self,
+        request: &mut Request,
+        config: &'a Config,
+    ) -> Option<&'a str> {
+        let resolved = self.resolve(request.headers());
+        request.extensions_mut().insert(resolved);
+        match resolved.0 {
+            Ok(CredentialRef::Project(index)) => config
+                .project_credentials
+                .get(index)
+                .map(|user| user.tenant_id.as_str()),
+            _ => None,
+        }
     }
 
     fn tag(&self, token: &str) -> CredentialTag {
@@ -504,6 +616,7 @@ mod tests {
     fn principal(scope: PrincipalScope, roles: &[&str]) -> Principal {
         Principal {
             tenant_id: "tenant".to_string(),
+            project_id: None,
             scope,
             roles: roles.iter().map(|role| (*role).to_string()).collect(),
         }
