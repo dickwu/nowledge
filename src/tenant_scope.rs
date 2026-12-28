@@ -216,6 +216,7 @@ pub fn restore_logical_id(index_uid: &str, mut document: Value) -> Value {
 
 #[derive(Debug, Clone)]
 pub struct TenantFilter {
+    tenant_id: String,
     clauses: Vec<String>,
 }
 
@@ -223,8 +224,22 @@ impl TenantFilter {
     pub fn new(tenant_id: &str) -> Result<Self, ApiError> {
         require_non_empty("tenant_id", tenant_id)?;
         Ok(Self {
+            tenant_id: tenant_id.to_string(),
             clauses: vec![format!("tenant_id = {}", meili_string(tenant_id)?)],
         })
+    }
+
+    /// Search filters can match case variants. Check the raw tenant on every
+    /// returned row before deduplication or restoring a legacy logical ID.
+    pub(crate) fn verify_documents(&self, documents: &[Value]) -> Result<(), ApiError> {
+        if documents.iter().any(|document| {
+            document.get("tenant_id").and_then(Value::as_str) != Some(self.tenant_id.as_str())
+        }) {
+            return Err(ApiError::Upstream(
+                "Meilisearch returned a document outside its tenant scope".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn eq(mut self, field: &'static str, value: &str) -> Result<Self, ApiError> {
@@ -340,7 +355,7 @@ impl TenantFilter {
         Ok(self)
     }
 
-    pub fn finish(self) -> String {
+    pub fn finish(&self) -> String {
         self.clauses.join(" AND ")
     }
 }

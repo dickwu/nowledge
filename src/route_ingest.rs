@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -32,36 +32,26 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub(crate) struct SyncIngestTracker {
-    task_id: Arc<Mutex<Option<String>>>,
+    // The timeout layer runs before the credential selects a tenant. Retain
+    // the selected service with the task so cleanup cannot use another store.
+    task: Arc<OnceLock<(String, IngestService)>>,
 }
 
 impl SyncIngestTracker {
-    fn set_task_id(&self, task_id: &str) {
-        *self
-            .task_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task_id.to_string());
-    }
-
-    fn task_id(&self) -> Option<String> {
-        self.task_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    fn track(&self, task_id: &str, service: &IngestService) {
+        let _ = self.task.set((task_id.to_string(), service.clone()));
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct SyncIngestTimeoutState {
     timeout: Duration,
-    service: IngestService,
 }
 
 impl SyncIngestTimeoutState {
     pub(crate) fn new(state: &AppState) -> Self {
         Self {
             timeout: Duration::from_millis(state.config.sync_ingest_timeout_ms),
-            service: ingest_service(state),
         }
     }
 }
@@ -85,9 +75,9 @@ pub(crate) async fn enforce_sync_ingest_timeout(
     match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(response) => {
             if response.status().is_client_error() || response.status().is_server_error() {
-                if let Some(task_id) = tracker.task_id() {
-                    state.service.supervise_terminal_transition(
-                        task_id,
+                if let Some((task_id, service)) = tracker.task.get() {
+                    service.supervise_terminal_transition(
+                        task_id.clone(),
                         IngestTerminalTransition::Failed,
                         "failed to finalize sync ingest task",
                     );
@@ -96,12 +86,12 @@ pub(crate) async fn enforce_sync_ingest_timeout(
             response
         }
         Err(_) => {
-            if let Some(task_id) = tracker.task_id() {
-                if let Ok(result) = state.service.task_result(&task_id, None, true) {
+            if let Some((task_id, service)) = tracker.task.get() {
+                if let Ok(result) = service.task_result(task_id, None, true) {
                     return Json(result).into_response();
                 }
-                state.service.supervise_terminal_transition(
-                    task_id,
+                service.supervise_terminal_transition(
+                    task_id.clone(),
                     IngestTerminalTransition::Interrupted,
                     "failed to interrupt timed-out ingest task",
                 );
@@ -173,9 +163,10 @@ pub(crate) async fn ingest_file_sync(
     require_owner_for_write(&user, request.owner_user_id.as_deref())?;
     validate_fragment_policy("fragment_policy", request.fragment_policy.as_ref())?;
     authorize_ingest_request(&user, &request, &state.config)?;
+    let service = ingest_service(&state);
     Ok(Json(
-        ingest_service(&state)
-            .ingest_sync(request, None, |task_id| tracker.set_task_id(task_id))
+        service
+            .ingest_sync(request, None, |task_id| tracker.track(task_id, &service))
             .await?,
     ))
 }
@@ -211,10 +202,11 @@ pub(crate) async fn ingest_upload_sync(
     require_owner_for_write(&user, prepared.request.owner_user_id.as_deref())?;
     validate_fragment_policy("fragment_policy", prepared.request.fragment_policy.as_ref())?;
     authorize_ingest_request(&user, &prepared.request, &state.config)?;
+    let service = ingest_service(&state);
     Ok(Json(
-        ingest_service(&state)
+        service
             .ingest_sync(prepared.request, prepared.staged_upload, |task_id| {
-                tracker.set_task_id(task_id)
+                tracker.track(task_id, &service)
             })
             .await?,
     ))

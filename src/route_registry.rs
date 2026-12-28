@@ -1,4 +1,7 @@
-use axum::{extract::State, handler::Handler};
+use axum::{
+    extract::{Request, State},
+    handler::Handler,
+};
 
 use crate::{
     app::AppState,
@@ -89,8 +92,8 @@ impl_guard_route_tuples!(UserGuardRouteTuple, UserGuard);
 impl_guard_route_tuples!(CompanyWriterGuardRouteTuple, CompanyWriterGuard);
 impl_guard_route_tuples!(AdminGuardRouteTuple, AdminGuard);
 
-// These identity functions add no middleware and never execute at request time;
-// their bounds only make route-policy drift a compile error.
+// These bounds make route-policy drift a compile error. Only protected
+// handlers perform credential-based tenant selection.
 pub(crate) fn require_public_route<H, T>(handler: H) -> H
 where
     H: Handler<T, AppState>,
@@ -99,28 +102,43 @@ where
     handler
 }
 
-pub(crate) fn require_user_guard<H, T>(handler: H) -> H
+#[derive(Clone)]
+pub(crate) struct TenantHandler<H>(H);
+
+impl<H, T> Handler<T, AppState> for TenantHandler<H>
+where
+    H: Handler<T, AppState>,
+{
+    type Future = H::Future;
+
+    fn call(self, mut request: Request, state: AppState) -> Self::Future {
+        let scoped = state.for_request(&mut request);
+        self.0.call(request, scoped)
+    }
+}
+
+pub(crate) fn require_user_guard<H, T>(handler: H) -> TenantHandler<H>
 where
     H: Handler<T, AppState>,
     T: UserGuardRouteTuple,
 {
-    handler
+    TenantHandler(handler)
 }
 
-pub(crate) fn require_company_writer_guard<H, T>(handler: H) -> H
+pub(crate) fn require_company_writer_guard<H, T>(handler: H) -> TenantHandler<H>
 where
     H: Handler<T, AppState>,
     T: CompanyWriterGuardRouteTuple,
 {
-    handler
+    TenantHandler(handler)
 }
 
-pub(crate) fn require_admin_guard<H, T>(handler: H) -> H
+pub(crate) fn require_admin_guard<H, T>(handler: H) -> TenantHandler<H>
 where
     H: Handler<T, AppState>,
     T: AdminGuardRouteTuple,
 {
-    handler
+    TenantHandler(handler)
 }
 
 macro_rules! require_declared_guard {

@@ -3380,6 +3380,7 @@ impl KnowledgeRepository for MeiliRepository {
         index_uid: &str,
         query: &str,
     ) -> Result<Option<Value>, ApiError> {
+        let filter = TenantFilter::new(tenant_id)?;
         let mut response = self
             .admin
             .search_value(
@@ -3387,11 +3388,12 @@ impl KnowledgeRepository for MeiliRepository {
                 json!({
                     "q": query,
                     "limit": 20,
-                    "filter": TenantFilter::new(tenant_id)?.finish()
+                    "filter": filter.finish()
                 }),
             )
             .await?;
         if let Some(hits) = response.get_mut("hits").and_then(Value::as_array_mut) {
+            filter.verify_documents(hits)?;
             let preferred = prefer_tenant_documents(index_uid, std::mem::take(hits));
             *hits = preferred
                 .into_iter()
@@ -3419,6 +3421,7 @@ impl MeiliRepository {
                 }),
             )
             .await?;
+        filter.verify_documents(&response.hits)?;
         prefer_tenant_documents(index_uid, response.hits)
             .into_iter()
             .next()
@@ -3469,7 +3472,7 @@ impl MeiliRepository {
             ));
         }
 
-        let filter = filter.finish();
+        let encoded_filter = filter.finish();
         let mut stable_sort = sort
             .unwrap_or_default()
             .iter()
@@ -3504,7 +3507,7 @@ impl MeiliRepository {
                 .admin
                 .fetch_filtered_documents_page(
                     index_uid,
-                    &filter,
+                    &encoded_filter,
                     &stable_sort,
                     offset,
                     requested_limit,
@@ -3559,6 +3562,7 @@ impl MeiliRepository {
                 )));
             }
 
+            filter.verify_documents(&page.results)?;
             for document in &page.results {
                 let physical_id = match document.get("id") {
                     Some(Value::String(id)) => format!("string:{id}"),
@@ -4210,6 +4214,45 @@ mod tests {
             MeiliRepository::new(MeiliAdmin::from_config(&config), false),
             requests,
         )
+    }
+
+    #[tokio::test]
+    async fn tenant_reads_require_exact_scope_on_all_rows_before_restoring_ids() {
+        let index = "rag_source_documents";
+        let filter = TenantFilter::new("tenant-a").unwrap();
+        let current = tenant_document("tenant-a", index, "shared", &json!({})).unwrap();
+        for (legacy, allowed) in [
+            (json!({"id":"shared","tenant_id":"tenant-a"}), true),
+            (json!({"id":"shared","tenant_id":"Tenant-A"}), false),
+            (json!({"id":"shared","tenant_id":"tenant-b"}), false),
+            (json!({"id":"shared"}), false),
+        ] {
+            let rows = [current.clone(), legacy];
+            let (repository, _) = spawn_operation_query_repository(json!({
+                "hits": rows,
+                "results": rows,
+                "offset": 0,
+                "limit": DEFAULT_MEILI_SCAN_PAGE_SIZE,
+                "total": rows.len()
+            }))
+            .await;
+            let one = repository
+                .search_tenant_one::<Value>(index, filter.clone())
+                .await;
+            let many = repository
+                .search_tenant_many::<Value>(index, filter.clone(), None)
+                .await;
+            let debug = repository.debug_search("tenant-a", index, "").await;
+            if allowed {
+                assert_eq!(one.unwrap().unwrap()["id"], "shared");
+                assert_eq!(many.unwrap().unwrap().len(), 1);
+                assert_eq!(debug.unwrap().unwrap()["hits"][0]["id"], "shared");
+            } else {
+                assert!(matches!(one, Err(ApiError::Upstream(_))));
+                assert!(matches!(many, Err(ApiError::Upstream(_))));
+                assert!(matches!(debug, Err(ApiError::Upstream(_))));
+            }
+        }
     }
 
     fn operation_candidate_record(

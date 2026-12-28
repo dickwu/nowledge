@@ -9,7 +9,10 @@ use std::{
 };
 
 use anyhow::Context as _;
-use axum::{extract::FromRef, Router};
+use axum::{
+    extract::{FromRef, Request},
+    Router,
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch},
@@ -383,6 +386,50 @@ pub struct AppState {
     pub(crate) http_boundary: HttpBoundaryState,
     pub(crate) runtime: RuntimeSupervisor,
     pub(crate) credentials: Arc<CredentialIndex>,
+    other_tenants: Arc<HashMap<String, TenantState>>,
+}
+
+/// Store caches, audit journaling and ingest queues all carry tenant-local
+/// IDs. Share the process runtime, upstream clients and pressure budgets,
+/// but never those tenant-local resources.
+struct TenantState {
+    config: Arc<Config>,
+    store: Store,
+    ingest_manager: IngestTaskManager,
+    audit_recorder: AuditRecorder,
+}
+
+impl TenantState {
+    fn new(
+        config: Arc<Config>,
+        runtime_meili: &MeiliAdmin,
+        index_admin: &MeiliAdmin,
+        metrics: &Metrics,
+        runtime: &RuntimeSupervisor,
+    ) -> Self {
+        let store = Store::new_with_meili_admins_and_metrics(
+            &config,
+            runtime_meili.clone(),
+            index_admin.clone(),
+            metrics.clone(),
+        );
+        let audit_recorder = AuditRecorder::new(
+            config.clone(),
+            store.clone(),
+            runtime.clone(),
+            metrics.clone(),
+        );
+        let ingest_manager = IngestTaskManager::new(store.clone(), config.clone(), runtime.clone());
+        spawn_ingest_task_cleanup(store.clone(), &config, runtime);
+        spawn_trace_persister(store.clone(), runtime);
+        spawn_trace_retention(store.clone(), &config, runtime);
+        Self {
+            config,
+            store,
+            ingest_manager,
+            audit_recorder,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -426,42 +473,69 @@ impl AppState {
     pub fn new(config: Arc<Config>) -> Self {
         let (runtime_meili, index_admin) = MeiliAdmin::pair_from_config(&config);
         let metrics = Metrics::new();
-        let store = Store::new_with_meili_admins_and_metrics(
-            &config,
-            runtime_meili.clone(),
-            index_admin.clone(),
-            metrics.clone(),
-        );
         let runtime = RuntimeSupervisor::new();
-        let audit_recorder = AuditRecorder::new(
-            config.clone(),
-            store.clone(),
-            runtime.clone(),
-            metrics.clone(),
-        );
+        let new_tenant =
+            |config| TenantState::new(config, &runtime_meili, &index_admin, &metrics, &runtime);
+        let primary = new_tenant(config.clone());
+        let credentials = Arc::new(CredentialIndex::from_config(&config));
+        let mut other_tenants = HashMap::new();
+        for tenant_id in credentials.project_tenants(&config) {
+            if tenant_id != config.tenant_id {
+                other_tenants
+                    .entry(tenant_id.to_owned())
+                    .or_insert_with(|| {
+                        let mut scoped = (*config).clone();
+                        scoped.tenant_id = tenant_id.to_owned();
+                        new_tenant(Arc::new(scoped))
+                    });
+            }
+        }
         let http_boundary = HttpBoundaryState::new(&config);
         let llm_providers = LlmProviderRegistry::new_with_metrics(config.clone(), metrics.clone());
         config.start_codex_secret_refresh_task();
-        let ingest_manager = IngestTaskManager::new(store.clone(), config.clone(), runtime.clone());
-        spawn_ingest_task_cleanup(store.clone(), &config, &runtime);
-        spawn_trace_persister(store.clone(), &runtime);
-        spawn_trace_retention(store.clone(), &config, &runtime);
-        let credentials = Arc::new(CredentialIndex::from_config(&config));
         Self {
             credentials,
-            store,
+            store: primary.store,
             runtime_meili,
             meili: index_admin,
             llm_health: LlmHealthProbe::new(),
             analysis_llm_health: LlmHealthProbe::new(),
             llm_providers,
-            ingest_manager,
+            ingest_manager: primary.ingest_manager,
             metrics,
-            audit_recorder,
+            audit_recorder: primary.audit_recorder,
             http_boundary,
             runtime,
             config,
+            other_tenants: Arc::new(other_tenants),
         }
+    }
+
+    /// Select the resources for a verified key before the guard runs. A
+    /// missing or ambiguous key stays on the ordinary guard's denial path.
+    pub(crate) fn for_request(mut self, request: &mut Request) -> Self {
+        if !self.other_tenants.is_empty() {
+            if let Some(tenant) = self
+                .credentials
+                .bound_tenant(request, &self.config)
+                .and_then(|id| self.other_tenants.get(id))
+            {
+                self.config = tenant.config.clone();
+                self.store = tenant.store.clone();
+                self.ingest_manager = tenant.ingest_manager.clone();
+                self.audit_recorder = tenant.audit_recorder.clone();
+            }
+        }
+        self
+    }
+
+    /// Startup and shutdown use the same set of configured tenant stores.
+    pub fn tenant_stores(&self) -> impl Iterator<Item = (&str, &Store)> {
+        std::iter::once((self.tenant_id(), &self.store)).chain(
+            self.other_tenants
+                .iter()
+                .map(|(id, tenant)| (id.as_str(), &tenant.store)),
+        )
     }
 
     pub fn tenant_id(&self) -> &str {
@@ -497,6 +571,9 @@ impl AppState {
     /// admitted; [`AppState::shutdown_until`] closes and flushes it afterwards.
     pub fn begin_http_drain(&self) {
         self.ingest_manager.begin_shutdown();
+        for tenant in self.other_tenants.values() {
+            tenant.ingest_manager.begin_shutdown();
+        }
     }
 
     pub fn begin_shutdown(&self) {
@@ -561,25 +638,26 @@ impl AppState {
     pub async fn shutdown_until(&self, deadline: tokio::time::Instant) {
         self.begin_shutdown();
         self.runtime.shutdown_until(deadline).await;
-        match tokio::time::timeout_at(
-            deadline,
-            self.store
-                .interrupt_nonterminal_ingest_tasks_async(self.tenant_id()),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                let diagnostic = safe_cause_diagnostic(&err);
-                tracing::warn!(
-                    cause_category = diagnostic.category,
-                    cause_fingerprint = %diagnostic.fingerprint,
-                    "failed to finalize interrupted ingest tasks during shutdown"
-                );
+        for (tenant_id, store) in self.tenant_stores() {
+            match tokio::time::timeout_at(
+                deadline,
+                store.interrupt_nonterminal_ingest_tasks_async(tenant_id),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let diagnostic = safe_cause_diagnostic(&err);
+                    tracing::warn!(
+                        cause_category = diagnostic.category,
+                        cause_fingerprint = %diagnostic.fingerprint,
+                        "failed to finalize interrupted ingest tasks during shutdown"
+                    );
+                }
+                Err(_) => tracing::warn!(
+                    "shutdown deadline elapsed before interrupted task states were journaled"
+                ),
             }
-            Err(_) => tracing::warn!(
-                "shutdown deadline elapsed before interrupted task states were journaled"
-            ),
         }
     }
 }

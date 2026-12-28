@@ -495,7 +495,16 @@ pub fn build_cors_layer(config: &Config) -> anyhow::Result<CorsLayer> {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([ACCEPT, AUTHORIZATION, CONTENT_TYPE, X_REQUEST_ID])
+        .allow_headers([
+            ACCEPT,
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            X_REQUEST_ID,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-tenant-id"),
+            HeaderName::from_static("x-project-id"),
+            HeaderName::from_static("mcp-protocol-version"),
+        ])
         .expose_headers([X_REQUEST_ID, RETRY_AFTER, DEPRECATION, LINK]);
 
     if config.cors_allowed_origins == ["*"] {
