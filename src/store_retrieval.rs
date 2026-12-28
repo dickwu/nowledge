@@ -372,7 +372,6 @@ impl Store {
                 link.tenant_id == search.tenant
                     && link.status == "active"
                     && link.relation != "part_of"
-                    && link.has_valid_owner_scope()
                     && link_visible_to_owner(link, search.owner.as_deref())
             }) {
                 let (seed, target) = if let Some(score) = seeds.get(&link.source_uri) {

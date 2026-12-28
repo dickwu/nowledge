@@ -130,6 +130,7 @@ impl Store {
                     && link.status == "active"
                     && link.relation == "part_of"
                     && link.source_uri == fragment.uri
+                    && link_visible_to_owner(link, fragment.owner_user_id.as_deref())
             })
             .cloned();
         let source_document_uri = fragment

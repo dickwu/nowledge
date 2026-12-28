@@ -5312,6 +5312,7 @@ impl Store {
                             && link.status == "active"
                             && link.relation == "part_of"
                             && link.source_uri == fragment.uri
+                            && link_visible_to_owner(link, source_owner_user_id.as_deref())
                     })
                     .map(|link| link.target_uri.clone())
             })
@@ -8836,7 +8837,8 @@ fn neighbor_fragments_for_hit_locked(
 }
 
 fn link_visible_to_owner(link: &KnowledgeLink, owner_user_id: Option<&str>) -> bool {
-    owner_can_see_optional(link.owner_user_id.as_deref(), owner_user_id)
+    link.has_valid_owner_scope()
+        && owner_can_see_optional(link.owner_user_id.as_deref(), owner_user_id)
 }
 
 fn owner_can_see_optional(resource_owner: Option<&str>, owner_user_id: Option<&str>) -> bool {

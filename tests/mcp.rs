@@ -397,6 +397,16 @@ async fn owner_scope_applies_to_every_tool_including_granted_service_and_admin_k
 #[tokio::test]
 async fn shared_links_cannot_disclose_private_endpoints() {
     let app = app();
+    let doc = write(
+        &app,
+        Method::POST,
+        "/v1/ingest/files:sync",
+        ADMIN,
+        json!({"source_id":"start","revision_id":"v1","title":"Start","content":"sharedmanual"}),
+    )
+    .await;
+    let source = &doc["fragment_uris"][0];
+    assert!(source.is_string());
     for target in ["ctx://company/manual", "ctx://user/state/profile/private"] {
         write(
             &app,
@@ -404,22 +414,20 @@ async fn shared_links_cannot_disclose_private_endpoints() {
             "/v1/links",
             ADMIN,
             json!({
-                "source_uri":"ctx://company/start", "target_uri":target, "relation":"related_to",
+                "source_uri":source, "target_uri":target, "relation":"related_to",
                 "rationale":"sharedlink"
             }),
         )
         .await;
     }
     for key in [ALICE, BFF, ADMIN] {
-        let links = tool(
-            &app,
-            key,
-            "nowledge_links",
-            json!({"uri":"ctx://company/start"}),
-        )
-        .await;
-        assert_eq!(links["outbound"].as_array().unwrap().len(), 1);
-        assert_eq!(links["outbound"][0]["target_uri"], "ctx://company/manual");
+        let links = tool(&app, key, "nowledge_links", json!({"uri":source})).await;
+        let outbound = links["outbound"].as_array().unwrap();
+        assert_eq!(outbound.len(), 2);
+        assert!(outbound
+            .iter()
+            .any(|link| link["target_uri"] == "ctx://company/manual"));
+        assert!(outbound.iter().any(|link| link["relation"] == "part_of"));
         let search = tool(
             &app,
             key,
@@ -429,6 +437,20 @@ async fn shared_links_cannot_disclose_private_endpoints() {
         .await;
         assert_eq!(search["links"].as_array().unwrap().len(), 1);
         assert!(!search.to_string().contains("private"));
+        let search = write(
+            &app,
+            Method::POST,
+            "/v1/context/search",
+            key,
+            json!({"query":"sharedmanual","scope":"company","include":["links"],"expand_links":true}),
+        ).await;
+        let related = search["hits"][0]["related_links"].as_array().unwrap();
+        assert!(related
+            .iter()
+            .any(|link| link["target_uri"] == "ctx://company/manual"));
+        assert!(!search
+            .to_string()
+            .contains("ctx://user/state/profile/private"));
     }
 }
 
