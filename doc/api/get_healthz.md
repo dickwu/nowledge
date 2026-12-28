@@ -34,6 +34,28 @@ Schema: `HealthResponse`
 | analysis_llm | object | Analysis-profile LLM health payload. A distinct analysis profile is probed independently and can make readiness unhealthy. |
 | usage | object | Compact usage summary. |
 
+### Meilisearch version and capabilities
+
+Detailed health makes a best-effort `GET /version` alongside the regular
+checks. The runtime Meilisearch key can optionally have the `version`
+permission. Missing permission, a malformed or prerelease `pkgVersion`,
+an unavailable server or a response exceeding 350 ms or 4 KiB yields a
+null version and false flags. With no Meilisearch configured the same
+defaults apply. The version probe never gates readiness and `/readyz`
+does not run it.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `meilisearch.version` | string or null | Stable numeric release, for example `1.56.1`. |
+| `meilisearch.capabilities.supports_vector_filters` | boolean | Stable vector existence filters are available from [v1.60](https://www.meilisearch.com/docs/changelog/v1.60). |
+| `meilisearch.capabilities.supports_embedder_health` | boolean | The version supports [embedding failure diagnostics](https://www.meilisearch.com/docs/capabilities/hybrid_search/how_to/fix_embedding_errors) from v1.60. Tracking depends on configured embedders and `ignoreEmbedderFailure`. |
+
+The flags report version support only. Nowledge keeps using local
+`turbovec` and never changes Meilisearch runtime features during a probe.
+To inspect search settings, use the [admin settings audit](post_v1_debug_meili_search.md).
+
+### LLM health
+
 Each LLM profile is re-probed when its cached verdict is older than
 `RAG_HEALTH_LLM_PROBE_TTL_SECONDS`; concurrent cache misses share one probe,
 and public `/readyz` reads the same cache without probing. Probes always run at
@@ -92,7 +114,7 @@ flowchart TD
   n1["AdminGuard authenticates an admin principal"]
   n2["healthz calls detailed operational health"]
   n3["Store builds compact usage summary"]
-  n4["Hydration status, MeiliAdmin, and parser health are checked"]
+  n4["Check hydration, Meilisearch and parser health, and probe Meilisearch version separately"]
   n5["LlmHealthProbe checks primary and analysis profiles, probing at low effort when the cache is due"]
   n6["HTTP status is 200 when ready, 503 when unhealthy"]
   n0 --> n1

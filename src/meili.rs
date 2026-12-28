@@ -522,6 +522,37 @@ impl MeiliAdmin {
         self.url.is_some()
     }
 
+    /// Optional metadata for detailed diagnostics only. The runtime key may
+    /// lack the version action, and the probe must never gate readiness.
+    pub(crate) async fn version(&self) -> Option<[u32; 3]> {
+        let url = self.url.as_ref()?;
+        let probe = async {
+            let mut response = self
+                .client
+                .get(format!("{}/version", url.trim_end_matches('/')))
+                .headers(self.headers().ok()?)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len() + chunk.len() > 4096 {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&body).ok()?;
+            stable_version(value.get("pkgVersion")?.as_str()?)
+        };
+        timeout(Duration::from_millis(350), probe)
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub async fn health_status(&self) -> Value {
         let Some(url) = &self.url else {
             return json!({
@@ -897,8 +928,7 @@ impl MeiliAdmin {
         )))
     }
 
-    /// Read-only verification that an existing index has the exact managed
-    /// searchable, filterable, and sortable settings defined by this build.
+    /// Read-only verification of the settings managed by this build.
     pub async fn index_settings_match(&self, uid: &str) -> Result<bool, ApiError> {
         if !self.index_exists(uid).await? {
             return Ok(false);
@@ -1435,8 +1465,28 @@ impl MeiliAdmin {
     }
 
     async fn managed_settings_match(&self, uid: &str, desired: &Value) -> Result<bool, ApiError> {
+        Ok(self
+            .read_settings(uid)
+            .await?
+            .is_none_or(|current| managed_settings_equal(&current, desired)))
+    }
+
+    /// The caller authorizes the index before this read. Never return the
+    /// complete settings object: it may include upstream embedder credentials.
+    pub(crate) async fn settings_audit(&self, uid: &str) -> Result<Value, ApiError> {
+        let desired = settings_for(uid);
+        let current = self.read_settings(uid).await?;
+        Ok(json!({
+            "index_uid": uid,
+            "matches": current.as_ref().map(|settings| managed_settings_equal(settings, &desired)),
+            "desired": audit_projection(&desired),
+            "current": current.as_ref().map(audit_projection),
+        }))
+    }
+
+    async fn read_settings(&self, uid: &str) -> Result<Option<Value>, ApiError> {
         let Some(url) = &self.url else {
-            return Ok(true);
+            return Ok(None);
         };
         let response = self
             .client
@@ -1461,7 +1511,7 @@ impl MeiliAdmin {
             .json::<Value>()
             .await
             .map_err(meili_transport_error)?;
-        Ok(managed_settings_equal(&current, desired))
+        Ok(Some(current))
     }
 
     /// Read a failed response's bounded Meilisearch error object.
@@ -1802,6 +1852,71 @@ fn required_task_uid(value: &Value, action: &str) -> Result<String, ApiError> {
     })
 }
 
+/// Accept stable numeric releases only. In particular a 1.60.0 prerelease
+/// must not advertise the capabilities of the final release.
+fn stable_version(value: &str) -> Option<[u32; 3]> {
+    let mut parts = value.strip_prefix('v').unwrap_or(value).split('.');
+    let mut version = [0; 3];
+    for component in &mut version {
+        let part = parts.next()?;
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *component = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+/// The same identifier may be searchable in one index and filter-only in
+/// another. Keep one policy across fixed and lazily provisioned user indexes.
+/// The contextual copy also contains URI tokens, while title/body retain
+/// their independent fuzzy search fields.
+const EXACT_ATTRIBUTES: &[&str] = &[
+    "id",
+    "logical_id",
+    "tenant_id",
+    "tenant_hash",
+    "owner_user_id",
+    "owner_user_id_hash",
+    "source_id",
+    "revision_id",
+    "event_id",
+    "entity_id",
+    "fact_key",
+    "natural_key",
+    "code",
+    "codes",
+    "dataset_key",
+    "snapshot_id",
+    "index_uid",
+    "uri",
+    "parent_uri",
+    "ancestor_uris",
+    "source_document_uri",
+    "source_uri",
+    "target_uri",
+    "context_uri",
+    "context_uris",
+    "fragment_uris",
+    "expected_context_uris",
+    "expected_source_document_uris",
+    "task_id",
+    "operation_id",
+    "request_id",
+    "run_id",
+    "case_id",
+    "case_ids",
+    "change_id",
+    "component_id",
+    "manifest_id",
+    "eval_run_id",
+    "idempotency_key_hash",
+    "principal_owner_user_id_hash",
+    "resource_id_hash",
+    "reason_code",
+    "contextual_text",
+];
+
 pub fn settings_for(uid: &str) -> Value {
     let mut settings = if uid == "rag_audit_records" {
         json!({
@@ -1817,7 +1932,7 @@ pub fn settings_for(uid: &str) -> Value {
         })
     } else if uid.contains("context") {
         json!({
-            "searchableAttributes": ["title", "body", "uri"],
+            "searchableAttributes": ["title", "body", "uri", "source_id", "revision_id", "contextual_text"],
             "filterableAttributes": ["id", "uri", "tenant_id", "owner_user_id", "index_uid", "index_kind", "layer", "ancestor_uris", "status", "privacy", "source_id", "revision_id", "node_kind", "retrieval_role", "retrieval_enabled", "parent_uri", "source_document_uri", "fragment_index", "block_type", "page_idx", "heading_level", "artifact_refs.artifact_kind", CONTEXT_SECTION_PATH_TRIGRAMS_FIELD],
             "sortableAttributes": ["updated_at", "layer"],
             "stopWords": ENGLISH_STOP_WORDS
@@ -1920,7 +2035,33 @@ pub fn settings_for(uid: &str) -> Value {
     }
     ensure_searchable_attribute(&mut settings, "logical_id");
     ensure_sortable_attribute(&mut settings, "id");
+    settings["typoTolerance"] = json!({
+        "enabled": true,
+        "disableOnAttributes": EXACT_ATTRIBUTES,
+    });
     settings
+}
+
+fn audit_projection(settings: &Value) -> Value {
+    // Accept attribute names only. Do not relay raw nested settings or
+    // arbitrary objects supplied by an upstream proxy.
+    let names = |list: &Value| {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "searchableAttributes": names(&settings["searchableAttributes"]),
+        "filterableAttributes": names(&settings["filterableAttributes"]),
+        "sortableAttributes": names(&settings["sortableAttributes"]),
+        "typoTolerance": {
+            "enabled": settings["typoTolerance"]["enabled"].as_bool(),
+            "disableOnAttributes": names(&settings["typoTolerance"]["disableOnAttributes"]),
+        },
+    })
 }
 
 fn managed_settings_equal(current: &Value, desired: &Value) -> bool {
@@ -1933,6 +2074,13 @@ fn managed_settings_equal(current: &Value, desired: &Value) -> bool {
             current.get("sortableAttributes"),
             desired.get("sortableAttributes"),
         )
+        && desired.get("typoTolerance").is_none_or(|typos| {
+            current["typoTolerance"]["enabled"] == typos["enabled"]
+                && unordered_string_arrays_equal(
+                    current["typoTolerance"].get("disableOnAttributes"),
+                    typos.get("disableOnAttributes"),
+                )
+        })
         // Only indexes whose managed settings declare stop words pin them;
         // Meilisearch reports stop words as a set.
         && desired.get("stopWords").is_none_or(|stop_words| {
@@ -2532,6 +2680,68 @@ mod tests {
     }
 
     #[test]
+    fn only_stable_numeric_meili_versions_are_recognized() {
+        assert_eq!(stable_version("1.56.1"), Some([1, 56, 1]));
+        assert_eq!(stable_version("v1.60.0"), Some([1, 60, 0]));
+        for version in ["", "1.6", "1.60.0-rc.1", "1.60.0.0", "1.60.+1", "unknown"] {
+            assert!(stable_version(version).is_none());
+        }
+    }
+
+    #[test]
+    fn typo_policy_protects_ids_and_detects_drift_without_pinning_other_options() {
+        for &uid in FIXED_INDEXES
+            .iter()
+            .chain(&["rag_events__t_abc__u_def", "rag_context__t_abc__u_def"])
+        {
+            let desired = settings_for(uid);
+            let protected = desired["typoTolerance"]["disableOnAttributes"]
+                .as_array()
+                .unwrap();
+            for field in [
+                "id",
+                "logical_id",
+                "source_id",
+                "event_id",
+                "entity_id",
+                "fact_key",
+                "uri",
+                "code",
+                "tenant_id",
+                "owner_user_id",
+            ] {
+                assert!(
+                    protected.iter().any(|value| value == field),
+                    "{uid} {field}"
+                );
+            }
+            for field in ["body", "text", "statement", "title", "content"] {
+                assert!(
+                    !protected.iter().any(|value| value == field),
+                    "{uid} {field}"
+                );
+            }
+            let mut actual = desired.clone();
+            actual["typoTolerance"]["disableOnAttributes"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            actual["typoTolerance"]["minWordSizeForTypos"] = json!({"oneTypo": 5, "twoTypos": 9});
+            assert!(managed_settings_equal(&actual, &desired), "{uid}");
+            actual["typoTolerance"]["enabled"] = json!(false);
+            assert!(!managed_settings_equal(&actual, &desired), "{uid}");
+            actual["typoTolerance"]["enabled"] = json!(true);
+            actual["typoTolerance"]["disableOnAttributes"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            assert!(!managed_settings_equal(&actual, &desired), "{uid}");
+            actual.as_object_mut().unwrap().remove("typoTolerance");
+            assert!(!managed_settings_equal(&actual, &desired), "{uid}");
+        }
+    }
+
+    #[test]
     fn managed_settings_treat_only_set_valued_attributes_as_unordered() {
         let desired = json!({
             "searchableAttributes": ["title", "body"],
@@ -2564,6 +2774,10 @@ mod tests {
     fn context_indexes_pin_english_stop_words_and_pushdown_filters() {
         for uid in ["rag_company_context", "rag_context__t_abc__u_def"] {
             let settings = settings_for(uid);
+            let searchable = settings["searchableAttributes"].as_array().unwrap();
+            for field in ["title", "body", "uri", "contextual_text"] {
+                assert!(searchable.iter().any(|value| value == field));
+            }
             let filterable = settings["filterableAttributes"]
                 .as_array()
                 .expect("filterable attributes");

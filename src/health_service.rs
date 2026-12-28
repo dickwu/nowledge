@@ -6,6 +6,7 @@ use crate::{
     config::Config,
     error::ApiError,
     llm::{LlmHealthProbe, LlmHealthProbeResult, LlmProfile, LlmProviderRegistry, LlmRequest},
+    meili::FIXED_INDEXES,
     models::{
         HydrationReport, HydrationStatus, LlmStatusResponse, LlmTestRequest, LlmTestResponse,
     },
@@ -45,7 +46,17 @@ impl HealthService {
     }
 
     pub(crate) async fn health(state: &AppState) -> HealthPayload {
-        let check = operational_check(state).await;
+        let (mut check, version) =
+            tokio::join!(operational_check(state), state.runtime_meili.version());
+        let supports_1_60 = version.is_some_and(|number| number >= [1, 60, 0]);
+        check.meili["version"] =
+            json!(version.map(|[major, minor, patch]| format!("{major}.{minor}.{patch}")));
+        // Version eligibility only. Self-hosted deployments may have no
+        // embedders or may opt out of tracking failed embedding attempts.
+        check.meili["capabilities"] = json!({
+            "supports_vector_filters": supports_1_60,
+            "supports_embedder_health": supports_1_60,
+        });
         let usage = compact_usage_summary(
             state
                 .store
@@ -247,6 +258,30 @@ impl DiagnosticsService {
         )?;
         validate_meili_uid(&index_uid)
             .map_err(|_| ApiError::bad_request("index_uid contains invalid characters"))?;
+        if let Some(audit) = req.get("settings_audit") {
+            let audit = audit
+                .as_bool()
+                .ok_or_else(|| ApiError::bad_request("settings_audit must be a boolean"))?;
+            if audit {
+                // Unlike a document query, a settings read has no tenant
+                // filter. Resolve private UIDs against the tenant registry.
+                if !FIXED_INDEXES.contains(&index_uid.as_str())
+                    && !state
+                        .store
+                        .list_user_indexes(state.tenant_id())?
+                        .indexes
+                        .iter()
+                        .any(|index| {
+                            index.event_index_uid == index_uid
+                                || index.personal_context_index_uid == index_uid
+                        })
+                {
+                    return Err(ApiError::forbidden("index is outside the tenant registry"));
+                }
+                let report = state.runtime_meili.settings_audit(&index_uid).await?;
+                return Ok(redact_for_state(state, report));
+            }
+        }
         let query = req.get("query").and_then(Value::as_str).unwrap_or("");
         let raw = state
             .store
