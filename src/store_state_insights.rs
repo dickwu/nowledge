@@ -42,6 +42,20 @@ impl StoreData {
 }
 
 impl Store {
+    /// A projected summary or attachment can outlive its parent fact.
+    pub(crate) fn context_is_current(&self, node: &ContextNode) -> Result<bool, ApiError> {
+        let Some(parent) = node.state_parent_uri() else {
+            return Ok(true);
+        };
+        let Some(owner) = node.owner_user_id.as_deref() else {
+            return Ok(false);
+        };
+        Ok(self
+            .read()?
+            .current_state_uris(&node.tenant_id, owner)
+            .contains(parent))
+    }
+
     pub fn upsert_state_fact(
         &self,
         tenant_id: &str,
@@ -263,6 +277,15 @@ impl Store {
         tenant_id: &str,
         req: StateSearchRequest,
     ) -> Result<StateSearchResponse, ApiError> {
+        self.search_state_matching(tenant_id, req, |_| true)
+    }
+
+    pub(crate) fn search_state_matching(
+        &self,
+        tenant_id: &str,
+        req: StateSearchRequest,
+        predicate: fn(&StateItem) -> bool,
+    ) -> Result<StateSearchResponse, ApiError> {
         let data = self.read()?;
         let mut hits: Vec<_> = data
             .state_items
@@ -275,6 +298,7 @@ impl Store {
                     .unwrap_or(true)
             })
             .filter(|item| req.status.is_empty() || item.status == req.status)
+            .filter(|item| predicate(item))
             .filter(|item| req.state_types.is_empty() || req.state_types.contains(&item.state_type))
             .filter(|item| {
                 req.query

@@ -4,6 +4,10 @@ This directory contains one standalone English document for every HTTP API regis
 
 Each endpoint file includes request parameters, response fields, access rules, and a Mermaid internal logic call graph.
 
+For setup, see [gfit](integration/gfit.md) or [other company projects](integration/company-projects.md).
+Use [MCP](api/post_v1_mcp.md) for progressive agent retrieval and
+[trace evaluation](retrieval-eval.md) to compare ranked results.
+
 ## Retrieval and Source Documents
 
 Long documents are stored as non-retrieval `SourceDocument` records and fragmented into active `ContextNode` fragments. Default context search and RAG retrieval only search active fragments with `retrieval_enabled=true`, `retrieval_role=fragment`, and `status=active`; raw source documents are kept out of default retrieval.
@@ -23,6 +27,10 @@ Use `include: ["traceback"]`, `POST /v1/context/traceback`, or explicit `GET /v1
 `/v1/rag/answer` citations preserve the same source/location provenance as context hits, including `source_document_uri`, `page_idx`, `bbox`, `block_type`, `section_path`, parser artifact references, fragment offsets, and checksums when available.
 
 `ContextNode.node_kind` is one of `source_doc`, `fragment`, `abstract`, or `overview`. `ContextNode.retrieval_role` is one of `none`, `fragment`, or `overview`. Source documents are stored in `rag_source_documents` with `retrieval_enabled=false` by default.
+
+## Agent retrieval
+
+[POST /v1/mcp](api/post_v1_mcp.md) provides five read-only tools over Streamable HTTP. Start with `nowledge_search` or `nowledge_browse`, follow connections with `nowledge_links`, and request `abstract`, `overview`, or `full` from `nowledge_read` for selected URIs. Use `nowledge_state` to distinguish current facts, insights and active company revisions from historical events.
 
 ## HTTP Boundary Contract
 
@@ -136,6 +144,7 @@ by `RAG_INGEST_MAX_CONCURRENT_TASKS`. When full, both sync ingest routes return
 | `GET` | `/v1/ingest/tasks/{task_id}/result` | `get_ingest_task_result` | [api/get_v1_ingest_tasks_task_id_result.md](api/get_v1_ingest_tasks_task_id_result.md) |
 | `POST` | `/v1/ingest/uploads` | `create_ingest_upload` | [api/post_v1_ingest_uploads.md](api/post_v1_ingest_uploads.md) |
 | `POST` | `/v1/ingest/uploads:sync` | `ingest_upload_sync` | [api/post_v1_ingest_uploads_sync.md](api/post_v1_ingest_uploads_sync.md) |
+| `POST` | `/v1/mcp` | `mcp` | [api/post_v1_mcp.md](api/post_v1_mcp.md) |
 | `POST` | `/v1/rag/answer` | `rag_answer` | [api/post_v1_rag_answer.md](api/post_v1_rag_answer.md) |
 | `POST` | `/v1/rag/debug` | `rag_debug` | [api/post_v1_rag_debug.md](api/post_v1_rag_debug.md) |
 | `POST` | `/v1/rag/stream` | `rag_stream` | [api/post_v1_rag_stream.md](api/post_v1_rag_stream.md) |

@@ -60,6 +60,7 @@ use crate::{
         get_ingest_task_result, ingest_file_sync, ingest_upload_sync, SyncIngestTimeoutState,
     },
     route_llm::llm_title,
+    route_mcp::mcp,
     route_metrics::metrics,
     route_rag::{prompt_preview, rag_answer, rag_debug, rag_stream},
     route_registry::declare_routes,
@@ -179,6 +180,7 @@ declare_routes! {
     "/v1/llm/status" => get(llm_status, User);
     "/v1/llm/test" => post(llm_test, Admin);
     "/v1/llm/title" => post(llm_title, User);
+    "/v1/mcp" => post(mcp, User);
     "/v1/debug/traces/{trace_id}" => get(get_trace, Admin);
     "/v1/debug/meili/search" => post(debug_meili_search, Admin);
     "/v1/debug/prompt/preview" => post(prompt_preview, Admin);
