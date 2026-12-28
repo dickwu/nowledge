@@ -3,7 +3,37 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::models::{FragmentPolicy, ParsedBlock};
+use crate::models::{ContextNode, FragmentPolicy, ParsedBlock};
+use crate::util::truncate_chars;
+
+/// One search-only projection for Meili, staged vector warm-up and lazy embedding
+/// of legacy rows. The original body, character offsets and checksums stay intact.
+pub(crate) fn contextual_text(node: &ContextNode) -> String {
+    // An event title already identifies its type and entity. Adding a random
+    // event ID and fixed path segments overwhelms short notes such as
+    // "deploying" in the normalized lexical embedding.
+    if node.is_history() {
+        return format!("{}\n{}", node.title, node.body);
+    }
+    let path = node.source_document_uri.as_deref().unwrap_or(&node.uri);
+    let mut text = format!(
+        "{}\n{}\n",
+        truncate_chars(&node.title, 256),
+        truncate_chars(path, 384)
+    );
+    if !node.section_path.is_empty() {
+        let section = node
+            .section_path
+            .iter()
+            .take(8)
+            .map(|s| truncate_chars(s, 80))
+            .collect::<Vec<_>>();
+        text.push_str(&section.join(" > "));
+        text.push('\n');
+    }
+    text.push_str(&node.body);
+    text
+}
 
 /// Largest `chunk_size_chars` a caller may request. The fragmenter clamps to
 /// it as well, so internal callers cannot bypass request validation.

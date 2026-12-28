@@ -210,6 +210,12 @@ pub struct Config {
     pub vector_match_weight: f32,
     pub vector_match_doc_weight: f32,
     pub vector_match_min_score: f32,
+    pub vector_oversample_multiplier: usize,
+    pub vector_oversample_cap: usize,
+    pub expand_links: bool,
+    pub link_expansion_cap: usize,
+    pub reranker_url: Option<String>,
+    pub reranker_timeout_ms: u64,
     auth_config_error: Option<String>,
     boundary_config_error: Option<String>,
     previous_redaction_secrets: Vec<String>,
@@ -675,6 +681,26 @@ impl Config {
                 2.0,
                 &mut boundary_errors,
             ),
+            vector_oversample_multiplier: parse_env_number(
+                "RAG_VECTOR_OVERSAMPLE_MULTIPLIER",
+                4,
+                &mut boundary_errors,
+            ),
+            vector_oversample_cap: parse_env_number(
+                "RAG_VECTOR_OVERSAMPLE_CAP",
+                100,
+                &mut boundary_errors,
+            ),
+            expand_links: std::env::var("RAG_EXPAND_LINKS").is_ok_and(|v| truthy(&v)),
+            link_expansion_cap: parse_env_number("RAG_LINK_EXPANSION_CAP", 5, &mut boundary_errors),
+            reranker_url: std::env::var("RAG_RERANKER_URL")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            reranker_timeout_ms: parse_env_number(
+                "RAG_RERANKER_TIMEOUT_MS",
+                1_500,
+                &mut boundary_errors,
+            ),
             vector_match_min_score: parse_env_number(
                 "RAG_VECTOR_MATCH_MIN_SCORE",
                 0.25,
@@ -1070,6 +1096,39 @@ impl Config {
         ] {
             if !value.is_finite() || value < 0.0 {
                 anyhow::bail!("{name} must be finite and non-negative");
+            }
+        }
+        for (name, value, maximum) in [
+            (
+                "RAG_VECTOR_OVERSAMPLE_MULTIPLIER",
+                self.vector_oversample_multiplier,
+                32,
+            ),
+            (
+                "RAG_VECTOR_OVERSAMPLE_CAP",
+                self.vector_oversample_cap,
+                1_000,
+            ),
+            ("RAG_LINK_EXPANSION_CAP", self.link_expansion_cap, 50),
+        ] {
+            if !(1..=maximum).contains(&value) {
+                anyhow::bail!("{name} must be between 1 and {maximum}");
+            }
+        }
+        if !(1..=30_000).contains(&self.reranker_timeout_ms) {
+            anyhow::bail!("RAG_RERANKER_TIMEOUT_MS must be between 1 and 30000");
+        }
+        if let Some(endpoint) = &self.reranker_url {
+            validate_absolute_http_url("RAG_RERANKER_URL", endpoint)?;
+            let url = reqwest::Url::parse(endpoint)?;
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                anyhow::bail!(
+                    "RAG_RERANKER_URL must not contain credentials, a query or a fragment"
+                );
             }
         }
         if !self.vector_match_min_score.is_finite()
@@ -1722,6 +1781,12 @@ impl Config {
             vector_match_weight: 4.0,
             vector_match_doc_weight: 2.0,
             vector_match_min_score: 0.25,
+            vector_oversample_multiplier: 4,
+            vector_oversample_cap: 100,
+            expand_links: false,
+            link_expansion_cap: 5,
+            reranker_url: None,
+            reranker_timeout_ms: 1_500,
             auth_config_error: None,
             boundary_config_error: None,
             previous_redaction_secrets: Vec::new(),

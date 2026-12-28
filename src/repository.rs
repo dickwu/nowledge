@@ -2097,6 +2097,12 @@ impl KnowledgeRepository for MeiliRepository {
             .map(|node| -> Result<Value, ApiError> {
                 let mut document = tenant_document(&node.tenant_id, index_uid, &node.uri, node)?;
                 if let Some(object) = document.as_object_mut() {
+                    if node.retrieval_enabled && node.retrieval_role == "fragment" {
+                        object.insert(
+                            "contextual_text".into(),
+                            Value::String(crate::fragmenter::contextual_text(node)),
+                        );
+                    }
                     object.insert(
                         CONTEXT_SECTION_PATH_TRIGRAMS_FIELD.to_string(),
                         json!(section_path_trigrams(&node.section_path)),
@@ -3119,7 +3125,10 @@ impl KnowledgeRepository for MeiliRepository {
             request.filters,
         )?;
         // The personal index is only ever the caller's own HMAC-derived UID.
-        let personal = match request.owner_user_id {
+        let personal = match request
+            .owner_user_id
+            .filter(|_| request.filters.scope != ContextScope::Company)
+        {
             Some(owner) => {
                 let routing = request
                     .resolver
@@ -3135,13 +3144,23 @@ impl KnowledgeRepository for MeiliRepository {
             None => None,
         };
 
-        let company_search = self.search_context_fragments(
-            "rag_company_context",
-            &meili_query,
-            &company_filter,
-            limit,
-            request.filters,
-        );
+        let company_search = async {
+            if matches!(
+                request.filters.scope,
+                ContextScope::Personal | ContextScope::History
+            ) {
+                return Ok(None);
+            }
+            self.search_context_fragments(
+                "rag_company_context",
+                &meili_query,
+                &company_filter,
+                limit,
+                request.filters,
+            )
+            .await
+            .map(Some)
+        };
         let personal_search = async {
             match &personal {
                 Some((index_uid, filter)) => self
@@ -3159,16 +3178,36 @@ impl KnowledgeRepository for MeiliRepository {
         };
         let (company, personal_result) = tokio::try_join!(company_search, personal_search)?;
 
-        let mut stages = vec![context_stage(
-            "fragments_company",
-            "rag_company_context",
-            request.query,
-            &meili_query,
-            &company_filter,
-            &company,
-        )];
-        let mut ranked = company.hits;
-        if let (Some((index_uid, filter)), Some(personal_hits)) = (&personal, personal_result) {
+        let mut stages = Vec::new();
+        let mut ranked = Vec::new();
+        // Stage diagnostics also expose URIs. Verify exact scope before
+        // constructing them, even if an upstream filter matched a case alias.
+        if let Some(mut company) = company {
+            company.hits.retain(|(node, _)| {
+                node.tenant_id == request.tenant_id
+                    && node.index_uid == "rag_company_context"
+                    && node.owner_user_id.is_none()
+                    && node.privacy == "company"
+                    && node.index_kind == "company"
+            });
+            stages.push(context_stage(
+                "fragments_company",
+                "rag_company_context",
+                request.query,
+                &meili_query,
+                &company_filter,
+                &company,
+            ));
+            ranked = company.hits;
+        }
+        if let (Some((index_uid, filter)), Some(mut personal_hits)) = (&personal, personal_result) {
+            personal_hits.hits.retain(|(node, _)| {
+                node.tenant_id == request.tenant_id
+                    && node.index_uid == *index_uid
+                    && node.owner_user_id.as_deref() == request.owner_user_id
+                    && node.privacy == "private"
+                    && node.index_kind == "personal"
+            });
             stages.push(context_stage(
                 "fragments_personal",
                 index_uid,
@@ -4030,9 +4069,29 @@ fn context_filter(
     let mut filters = vec![
         format!("tenant_id = {}", meili_string(tenant_id)?),
         "status = \"active\"".to_string(),
-        "retrieval_enabled = true".to_string(),
-        "retrieval_role = \"fragment\"".to_string(),
     ];
+    let fragments = r#"(retrieval_enabled = true AND retrieval_role = "fragment")"#;
+    if owner_user_id.is_some()
+        && matches!(
+            structured.scope,
+            ContextScope::All | ContextScope::Personal | ContextScope::State
+        )
+    {
+        filters.push(format!(r#"({fragments} OR (layer = 0 AND ancestor_uris IN ["ctx://user/state","ctx://user/insights"]))"#));
+    } else {
+        filters.push(fragments.into());
+    }
+    if structured.scope == ContextScope::History {
+        filters.push(r#"ancestor_uris = "ctx://user/history""#.into());
+    } else if structured.scope == ContextScope::State && owner_user_id.is_some() {
+        filters.push(r#"NOT (ancestor_uris = "ctx://user/history")"#.into());
+    }
+    if !structured.linked_uris.is_empty() {
+        let targets = meili_string_array(&structured.linked_uris)?;
+        filters.push(format!(
+            "(uri IN {targets} OR source_document_uri IN {targets})"
+        ));
+    }
     if let Some(owner) = owner_user_id {
         filters.push(format!("owner_user_id = {}", meili_string(owner)?));
         filters.push("privacy = \"private\"".to_string());
@@ -4727,6 +4786,36 @@ mod tests {
         assert!(personal_filter.contains("owner_user_id = \"owner-a\""));
         assert!(personal_filter.contains(&format!("index_uid = \"{personal_uid}\"")));
         assert_eq!(result.stages[0]["meili_query"], requests[0].1["q"]);
+    }
+
+    #[tokio::test]
+    async fn context_stages_never_expose_a_different_tenants_uris() {
+        let resolver = EventIndexResolver::new(b"repository-test-secret".to_vec());
+        let stub = ContextSearchStub::default();
+        stub.responses.lock().unwrap().insert(
+            "rag_company_context".to_string(),
+            json!({"hits": [
+                context_hit("Tenant-a", "rag_company_context", "ctx://company/foreign", 1.0),
+                context_hit("tenant-a", "rag_company_context", "ctx://company/local", 0.8)
+            ]}),
+        );
+        let repository = spawn_context_search_repository(stub).await;
+        let result = repository
+            .search_context(RepositoryContextSearchQuery {
+                tenant_id: "tenant-a",
+                owner_user_id: None,
+                query: "guide",
+                mode: "auto",
+                limit: 5,
+                filters: &ContextStructuredFilters::default(),
+                resolver: &resolver,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.nodes.len(), 1);
+        assert_eq!(result.nodes[0].uri, "ctx://company/local");
+        assert!(!json!(result.stages).to_string().contains("foreign"));
     }
 
     #[tokio::test]

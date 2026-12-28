@@ -1,5 +1,46 @@
 use super::*;
 
+impl ContextNode {
+    /// Both state types use `<type>/<slug>` before a layer or attachment.
+    /// Either slug may itself be "source", so delimit by path position.
+    pub(crate) fn state_parent_uri(&self) -> Option<&str> {
+        let path = self
+            .uri
+            .strip_prefix("ctx://user/state/")
+            .or_else(|| self.uri.strip_prefix("ctx://user/insights/"))?;
+        let suffix = path.splitn(3, '/').nth(2).map_or(0, |tail| tail.len() + 1);
+        Some(&self.uri[..self.uri.len() - suffix])
+    }
+}
+
+impl KnowledgeLink {
+    /// A shared edge must never disclose a private endpoint, even if a
+    /// legacy import omitted its owner.
+    pub(crate) fn has_valid_owner_scope(&self) -> bool {
+        self.owner_user_id.is_some()
+            || !(self.source_uri.starts_with("ctx://user/")
+                || self.target_uri.starts_with("ctx://user/"))
+    }
+}
+
+impl StoreData {
+    pub(super) fn current_state_uris(&self, tenant: &str, owner: &str) -> HashSet<&str> {
+        self.state_items
+            .values()
+            .filter(|s| s.tenant_id == tenant && s.owner_user_id == owner && s.is_current())
+            .map(|s| s.context_uri.as_str())
+            .chain(
+                self.insights
+                    .values()
+                    .filter(|s| {
+                        s.tenant_id == tenant && s.owner_user_id == owner && s.status == "active"
+                    })
+                    .map(|s| s.context_uri.as_str()),
+            )
+            .collect()
+    }
+}
+
 impl Store {
     pub fn upsert_state_fact(
         &self,
@@ -796,6 +837,7 @@ impl Store {
             .links
             .values()
             .filter(|link| link.tenant_id == tenant_id)
+            .filter(|link| include_all_private || link.has_valid_owner_scope())
             .filter(|link| {
                 if let Some(owner) = req.owner_user_id.as_deref() {
                     link.owner_user_id.as_deref().is_none()

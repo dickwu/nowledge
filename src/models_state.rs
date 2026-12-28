@@ -26,6 +26,15 @@ pub struct StateItem {
     pub updated_at: DateTime<Utc>,
 }
 
+impl StateItem {
+    pub(crate) fn is_current(&self) -> bool {
+        let at = Utc::now();
+        self.status == "active"
+            && self.valid_from.is_none_or(|start| start <= at)
+            && self.valid_to.is_none_or(|end| at < end)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpsertStateFactRequest {
     pub owner_user_id: Option<String>,

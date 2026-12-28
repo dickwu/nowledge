@@ -395,6 +395,9 @@ fn history_event_context_hit(state: &AppState, event: &HistoryEvent, query: &str
     );
     let title = format!("{} {}", event.event_type, event.entity_id);
     ContextHit {
+        freshness_tier: "history".into(),
+        active_state: false,
+        superseded: false,
         uri,
         title,
         layer: 2,

@@ -26,6 +26,7 @@ mod rag_stream_service;
 pub mod repository;
 pub mod request_context;
 mod request_validation;
+pub mod rerank;
 pub mod resolver;
 pub mod retrieval_eval;
 mod route_analysis;
