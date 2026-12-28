@@ -27,6 +27,7 @@ pub mod repository;
 pub mod request_context;
 mod request_validation;
 pub mod resolver;
+pub mod retrieval_eval;
 mod route_analysis;
 mod route_company_docs;
 mod route_context;
